@@ -9,7 +9,7 @@ jobs:
   # Mandatory complete upstream dependency resolution when the major DSH
   # family is upgraded. This prevents reusing a 0.1.5 graph under a 0.2 label.
   upstream-upgrade-family:
-    if: contains(github.head_ref || github.ref_name, 'upgrade-dsh-v0.2.2') || contains(github.head_ref || github.ref_name, 'ptc-node-linker') || contains(github.head_ref || github.ref_name, 'plugin-parity') || contains(github.head_ref || github.ref_name, 'plugin-client-lifecycle') || contains(github.head_ref || github.ref_name, 'official-mcp-wire') || contains(github.head_ref || github.ref_name, 'sensenova-native-curl')
+    if: contains(github.head_ref || github.ref_name, 'upgrade-dsh-v0.2.2') || contains(github.head_ref || github.ref_name, 'ptc-node-linker') || contains(github.head_ref || github.ref_name, 'plugin-parity') || contains(github.head_ref || github.ref_name, 'plugin-client-lifecycle') || contains(github.head_ref || github.ref_name, 'official-mcp-wire') || contains(github.head_ref || github.ref_name, 'sensenova-native-curl') || contains(github.head_ref || github.ref_name, 'subagent-any-model')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -56,15 +56,22 @@ jobs:
           # Real published Browser/Host Remote graph: authenticated loopback
           # RPC, durable Host state changes and Cordis cleanup.
           node "$GITHUB_WORKSPACE/scripts/test-android-official-remote-wire-parity.mjs" node_modules
+          # Execute routing and preset tests against the published production
+          # bundles, before applying the Android-only runtime transformations.
+          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-model-routing.mjs" node_modules
+          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-fork-model.mjs" node_modules
+          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-ui-presets.mjs" node_modules
+          node "$GITHUB_WORKSPACE/scripts/test-android-codex-subagent-launch.mjs" --bundle node_modules/@deepseek-ai/dsh-subagent-codex/lib/index.js
           # Exercise actual 0.2.2 compiled bundles before a costly ARM64
           # runtime rebuild. Keep the 0.1.5-specific contract tests separate.
           mkdir -p "$RUNNER_TEMP/dsh-android-sandbox/usr/lib"
           ln -s "$RUNNER_TEMP/dsh-graph/node_modules" "$RUNNER_TEMP/dsh-android-sandbox/usr/lib/node_modules"
+          compat_packages=@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex
           DSH_TARGET_VERSION=0.2.2-rc.5 \
-          DSH_COMPAT_ONLY_PACKAGES=@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node \
+          DSH_COMPAT_ONLY_PACKAGES="$compat_packages" \
             node "$GITHUB_WORKSPACE/scripts/android-runtime-patch.mjs" "$RUNNER_TEMP/dsh-android-sandbox/usr"
           DSH_TARGET_VERSION=0.2.2-rc.5 \
-          DSH_COMPAT_ONLY_PACKAGES=@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node \
+          DSH_COMPAT_ONLY_PACKAGES="$compat_packages" \
             node "$GITHUB_WORKSPACE/scripts/android-runtime-patch.mjs" "$RUNNER_TEMP/dsh-android-sandbox/usr"
   static-preflight:
     runs-on: ubuntu-latest
@@ -224,6 +231,10 @@ jobs:
           node app/src/main/assets/codex-relay-tdz-compat.mjs --self-test
           node --check app/src/main/assets/codex-subagent-compat.mjs
           node app/src/main/assets/codex-subagent-compat.mjs --self-test
+          node scripts/test-android-subagent-model-routing.mjs
+          node scripts/test-android-subagent-fork-model.mjs
+          node scripts/test-android-subagent-ui-presets.mjs
+          node scripts/test-android-codex-subagent-launch.mjs
           grep -Fq 'applyAndroidCodexSubagentCompat()' app/src/main/java/com/dshmobile/shell/EngineManager.kt
           grep -Fq 'applyAndroidCodexRelayTdzCompat()' app/src/main/java/com/dshmobile/shell/EngineManager.kt
           node --check scripts/dsh-mobile-toolbox-mcp.mjs

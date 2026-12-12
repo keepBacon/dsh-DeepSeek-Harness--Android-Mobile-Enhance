@@ -373,7 +373,18 @@ must "$ROOT/scripts/android-runtime-patch.mjs" 'DSH Android compat: direct singl
 must "$ROOT/scripts/android-runtime-patch.mjs" 'function\s+comboUrl'
 must "$ROOT/scripts/android-runtime-patch.mjs" 'function\s+partitionComboRecords'
 must "$ROOT/scripts/android-runtime-patch.mjs" 'return "/plugins/" + resource + "?rev=" + rev'
-forbid "$ROOT/scripts/android-runtime-patch.mjs" "'lib/client.js'"
+# Loader rewrites must still target the Host loader, never an old browser
+# bundle. Permit only the version-checked subagent settings dictionary patch;
+# every other client.js target remains rejected, regardless of quote style.
+python3 - "$ROOT/scripts/android-runtime-patch.mjs" <<'PY'
+import pathlib, re, sys
+source = pathlib.Path(sys.argv[1]).read_text()
+allowed = "eachPackage('@deepseek-ai/dsh-client-ui-settings-subagent', 'lib/client.js', patchSubagentModelSettings, { mandatory: true })"
+if source.count(allowed) != 1:
+    raise SystemExit('Expected exactly one reviewed subagent settings client patch')
+if re.search(r'''(['"`])lib/client\.js\1''', source.replace(allowed, '', 1)):
+    raise SystemExit('Unexpected browser client.js rewrite outside subagent settings')
+PY
 must "$ROOT/scripts/android-runtime-patch.mjs" 'DSH Android compat: StepFun Plan incomplete-terminal normalization'
 must "$ROOT/scripts/android-runtime-patch.mjs" 'function\s+mapStopReason'
 must "$ROOT/scripts/android-runtime-patch.mjs" 'message.provider === "stepfun-plan"'
