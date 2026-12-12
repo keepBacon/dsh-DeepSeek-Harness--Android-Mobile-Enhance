@@ -12,6 +12,14 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { stripTypeScriptTypes } from 'node:module'
 import { guardSkillApply } from './safe-mode-skill-patch.mjs'
+import { patchSubagentModelRouting } from './android-subagent-model-routing-patch.mjs'
+import { patchSubagentForkModel } from './android-subagent-fork-model-patch.mjs'
+import { patchCodexSubagentLaunch } from './android-codex-subagent-launch-patch.mjs'
+import {
+  patchSubagentBaseDelegation,
+  patchSubagentForkPreset,
+  patchSubagentModelSettings,
+} from './android-subagent-ui-presets-patch.mjs'
 
 const STRIP_WRAP = { prefix: 'async function __dsh_program__() {\n', suffix: '\n}' }
 
@@ -214,6 +222,12 @@ const wanted = new Set([
   '@deepseek-ai/dsh-tool-web',
   '@deepseek-ai/dsh-skill-filesystem',
   '@deepseek-ai/dsh-tool-skill',
+  '@deepseek-ai/dsh-tool-subagent',
+  '@deepseek-ai/dsh-subagent',
+  '@deepseek-ai/dsh-subagent-codex',
+  '@deepseek-ai/dsh-base',
+  '@deepseek-ai/dsh-web-app',
+  '@deepseek-ai/dsh-client-ui-settings-subagent',
 ])
 const dirs = packageDirsByName(wanted)
 const byName = new Map()
@@ -260,6 +274,22 @@ function eachPackage(name, relFile, fn, { mandatory = false, requiredIfPresent =
 function checkPatchedJavaScript(file) {
   const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' })
   if (result.status !== 0) throw new Error(`patched JavaScript failed syntax check: ${file}\n${result.stderr || result.stdout}`)
+}
+
+// Modern Android sessions without a saved model policy can use any registered,
+// resolvable LLM route. Discovery and delegation must agree, including forks.
+// Explicit Session policies and the provider preflight remain authoritative.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+  eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/index.js', patchSubagentModelRouting, { mandatory: true })
+  eachPackage('@deepseek-ai/dsh-subagent', 'lib/index.js', patchSubagentForkModel, { mandatory: true })
+  eachPackage('@deepseek-ai/dsh-base', 'cordis.patch.yml', patchSubagentBaseDelegation, { mandatory: true })
+  for (const preset of ['standard', 'ptc', 'cordis']) {
+    eachPackage('@deepseek-ai/dsh-web-app', `presets/${preset}.patch.yml`, patchSubagentForkPreset, { mandatory: true })
+  }
+  eachPackage('@deepseek-ai/dsh-client-ui-settings-subagent', 'lib/client.js', patchSubagentModelSettings, { mandatory: true })
+  // Product Codex is separate from a generic LLM subagent. Fix its JavaScript
+  // launcher when installed; native app-server availability/auth still apply.
+  eachPackage('@deepseek-ai/dsh-subagent-codex', 'lib/index.js', patchCodexSubagentLaunch, { requiredIfPresent: true })
 }
 
 function patchCodeRuntimeWorker(indexFile) {

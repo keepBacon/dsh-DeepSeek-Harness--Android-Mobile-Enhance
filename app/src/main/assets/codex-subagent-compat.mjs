@@ -38,9 +38,23 @@ const anchors = Object.freeze([
     'loadRuntime: loadSubagentRuntime,\n\t\t\tgetSubscriptionDefaultModel: () => {\n\t\t\t\tconst saved = defaultModel.status();\n\t\t\t\treturn saved.managed && modelCatalog.getModels().some((model) => model.id === saved.model) ? saved.model : void 0;\n\t\t\t},'
   ]
 ])
+function syntaxCheckLaunch() {
+  const args = ['--input-type=module','--check']
+  if (process.env.DSH_ANDROID_STANDALONE !== '1') return [process.execPath,args]
+  const prefix = process.env.TERMUX__PREFIX || process.env.PREFIX
+  if (!prefix || !prefix.startsWith('/') || prefix.split('/').includes('..') || prefix.includes('\0')) {
+    throw new Error('Android Codex compatibility check: embedded Node prefix unavailable')
+  }
+  // Android cannot exec an app-private binary directly. process.execPath can
+  // itself be linker64, which must receive the real Node binary before flags.
+  return ['/system/bin/linker64',[prefix.replace(/\/+$/, '')+'/bin/node',...args]]
+}
 function check(text) {
-  const proc = spawnSync(process.execPath, ['--input-type=module','--check'], {input:text,encoding:'utf8',timeout:6000,maxBuffer:2*1024*1024})
-  return proc.status === 0 && !proc.error
+  try {
+    const [command,args] = syntaxCheckLaunch()
+    const proc = spawnSync(command, args, {input:text,encoding:'utf8',timeout:6000,maxBuffer:2*1024*1024})
+    return proc.status === 0 && !proc.error
+  } catch { return false }
 }
 function plan(source) {
   if (source.includes(MARKER)) return { status:'already' }
