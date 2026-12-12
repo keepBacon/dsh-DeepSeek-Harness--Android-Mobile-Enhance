@@ -5313,7 +5313,10 @@ class MainActivity : ComponentActivity() {
           // Profile. Restore only the persisted mode choice and restart once.
           val restored = runCatching { rollbackOnBootFailure() }.getOrDefault(false)
           if (restored) {
-            engineManager.stopEngine()
+            if (!engineManager.stopEngine()) {
+              runOnUiThread { showEngineFailure("原模式设置已恢复，但旧引擎未退出，已取消重新启动") }
+              return@Thread
+            }
             started = engineManager.startEngine(runtimeAlreadyChecked = true)
             running = started && waitForEngineReady(45_000L)
           }
@@ -6559,7 +6562,10 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
               showStartingState("正在自动恢复 DSH…", recovery.output)
             }
-            engineManager.stopEngine()
+            if (!engineManager.stopEngine()) {
+              runOnUiThread { showEngineFailure("旧引擎未退出，已停止自动恢复") }
+              return@Thread
+            }
             started = engineManager.startEngine(runtimeAlreadyChecked = true)
             running = started && waitForEngineReady(45_000L)
           }

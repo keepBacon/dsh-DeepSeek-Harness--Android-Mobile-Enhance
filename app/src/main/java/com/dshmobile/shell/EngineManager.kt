@@ -1090,7 +1090,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
    */
   fun clearBrokenRuntime() {
     // Never lose the process handle or invalidate the installed runtime while
-    // a previous Host is still running (e.g. Android SIGKILL did not reap it).
+    // a previous Host is still running or its exit has not been confirmed.
     if (isEngineProcessAlive()) {
       throw java.io.IOException("旧 DSH 进程仍在运行，已取消运行时替换；请先在 Android 设置中强行停止应用")
     }
@@ -1373,6 +1373,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
       val live = ACTIVE_PROCESS.get()
       if (live?.isAlive == true) {
         append("\nLive managed Host mode: ").append(ACTIVE_PROCESS_MODE.get() ?: "unknown")
+        if (live is ManagedHostProcess) {
+          append("\nHost force-stop: ").append(live.forceStopStatus)
+        }
       }
       val spawned = try { lastLaunchedModeFile.readText().take(150).trim() } catch (_: Throwable) { "" }
       if (spawned.isNotBlank()) append("\nLast Host spawn: ").append(spawned.replace("\n", " "))
@@ -1998,7 +2001,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
         }
         return true
       }
-      if (ACTIVE_PROCESS.compareAndSet(active, null)) ACTIVE_PROCESS_MODE.set(null)
+      synchronized(PROCESS_LIFECYCLE_LOCK) {
+        if (ACTIVE_PROCESS.compareAndSet(active, null)) ACTIVE_PROCESS_MODE.set(null)
+      }
     }
 
     // 进程级 CAS：并发调用只有一个能真正启动（设备实证 EADDRINUSE 双启动）。
@@ -2058,7 +2063,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
       if (safeMode) env["DSH_ANDROID_SAFE_MODE"] = "1"
       // Serialize process launch with stop and reject any boot attempt that
       // was already in preflight when a stop was requested.
-      synchronized(PROCESS_LIFECYCLE_LOCK) {
+      val launched = synchronized(PROCESS_LIFECYCLE_LOCK) {
         if (stopGeneration != STOP_GENERATION.get()) {
           LAST_START_ERROR = "引擎启动期间收到停止请求；已取消过期的启动尝试"
           return false
@@ -2083,24 +2088,32 @@ class EngineManager(private val context: Context, private val pickToken: String?
         recordBootStage("node-spawned")
         engineProcess = child
         ACTIVE_PROCESS.set(child)
+        child
       }
 
       // Catch only truly immediate linker/loader failures here. The Activity
       // polls both the HTTP endpoint and child liveness at high frequency, so
       // a long fixed wait just adds cold-start latency.
-      val early = engineProcess?.waitFor(80, TimeUnit.MILLISECONDS) == true
-      if (early) {
-        val code = try { engineProcess?.exitValue() ?: -1 } catch (_: Throwable) { -1 }
-        if (ACTIVE_PROCESS.compareAndSet(engineProcess, null)) ACTIVE_PROCESS_MODE.set(null)
-        engineProcess = null
-        LAST_START_ERROR = "DSH 引擎启动后立即退出（exit=$code）"
-        val diag = engineDiagnostics(3500)
-        Log.e(TAG, "engine exited during boot: $diag")
-        return false
-      }
+      val early = launched.waitFor(80, TimeUnit.MILLISECONDS)
+      synchronized(PROCESS_LIFECYCLE_LOCK) {
+        // A stop may run during the short wait. Never clear another launch's
+        // handle or overwrite its diagnostics from this old startup attempt.
+        if (stopGeneration != STOP_GENERATION.get() || ACTIVE_PROCESS.get() !== launched) {
+          return false
+        }
+        if (early) {
+          val code = try { launched.exitValue() } catch (_: Throwable) { -1 }
+          if (ACTIVE_PROCESS.compareAndSet(launched, null)) ACTIVE_PROCESS_MODE.set(null)
+          if (engineProcess === launched) engineProcess = null
+          LAST_START_ERROR = "DSH 引擎启动后立即退出（exit=$code）"
+          val diag = engineDiagnostics(3500)
+          Log.e(TAG, "engine exited during boot: $diag")
+          return false
+        }
 
-      recordBootStage("node-live-awaiting-http-gateway")
-      LAST_START_ERROR = ""
+        recordBootStage("node-live-awaiting-http-gateway")
+        LAST_START_ERROR = ""
+      }
       true
     } catch (t: Throwable) {
       recordBootStage("android-start-exception")
@@ -3737,19 +3750,45 @@ class EngineManager(private val context: Context, private val pickToken: String?
    * mechanism as native libraries (always permitted for app data).
    */
   private fun startWithArgs(args: Array<String>, env: Map<String, String>): Process {
+    val identityDir = File(context.filesDir, "engine-process")
+    if (!identityDir.isDirectory && !identityDir.mkdirs()) {
+      throw java.io.IOException("无法创建 Host 进程身份目录")
+    }
+    val preload = File(identityDir, "host-identity.cjs")
+    val preloadSource = context.assets.open("dsh-host-identity.cjs").bufferedReader().use { it.readText() }
+    if (!preload.isFile || preload.readText() != preloadSource) writeTextAtomic(preload, preloadSource)
+    val identity = File(identityDir, "host-${java.util.UUID.randomUUID()}.stat")
+    val parentPid = android.os.Process.myPid()
+    val ownerUid = android.os.Process.myUid()
+    val hostEnv = env.toMutableMap()
+    hostEnv["DSH_ANDROID_HOST_IDENTITY_FILE"] = identity.absolutePath
+    hostEnv["DSH_ANDROID_HOST_PARENT_PID"] = parentPid.toString()
+    // Capture identity before any other preload/plugin can block startup.
+    // NODE_OPTIONS supports quoted paths; keep the existing compatibility hook.
+    hostEnv["NODE_OPTIONS"] = ("--require=" + JSONObject.quote(preload.absolutePath) +
+      " " + env["NODE_OPTIONS"].orEmpty()).trimEnd()
     fun build(argv: List<String>): ProcessBuilder =
       ProcessBuilder(argv).also { b ->
-        b.environment().putAll(env)
+        b.environment().putAll(hostEnv)
         b.directory(homeDir)
         b.redirectErrorStream(true)
         b.redirectOutput(engineLogFile)
       }
     return try {
-      build(args.toList()).start()
-    } catch (e: java.io.IOException) {
-      if (e.message?.contains("Permission denied") != true) throw e
-      Log.w(TAG, "direct exec denied, falling back to linker64: " + e.message)
-      build(listOf("/system/bin/linker64") + args.toList()).start()
+      val child = try {
+        build(args.toList()).start()
+      } catch (e: java.io.IOException) {
+        if (e.message?.contains("Permission denied") != true) throw e
+        Log.w(TAG, "direct exec denied, falling back to linker64: " + e.message)
+        build(listOf("/system/bin/linker64") + args.toList()).start()
+      }
+      ManagedHostProcess(child, identity, parentPid, ownerUid, object : ManagedHostProcess.NativeSignals {
+        override fun uidOf(pid: Int): Int = android.system.Os.stat("/proc/$pid").st_uid
+        override fun kill(pid: Int) = android.system.Os.kill(pid, android.system.OsConstants.SIGKILL)
+      })
+    } catch (t: Throwable) {
+      identity.delete()
+      throw t
     }
   }
 
@@ -3873,9 +3912,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
   /**
    * Stop the engine process (best-effort), including one started by another
    * EngineManager instance in this Android app process. MainActivity and
-   * EngineService run in the same process, so a shared Process reference is
-   * both safer and more portable than relying on java.lang.Process.pid(),
-   * which is not part of Android API 36.
+   * EngineService run in the same process. ManagedHostProcess binds the child
+   * to a private startup record and sends native SIGKILL after identity checks;
+   * Android's default destroyForcibly() may merely send SIGTERM again.
    */
   fun stopEngine(graceMillis: Long = 3_000, forceMillis: Long = 2_000): Boolean =
     synchronized(PROCESS_LIFECYCLE_LOCK) {
@@ -3888,6 +3927,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
       if (local != null) processes += local
       if (shared != null) processes += shared
       var stopped = true
+      val failures = mutableListOf<String>()
       for (process in processes) {
         try {
           if (process.isAlive) {
@@ -3901,18 +3941,24 @@ class EngineManager(private val context: Context, private val pickToken: String?
             // Critical: retain handles on failure so a later retry or the
             // watchdog still knows the old Host is present. Never start two.
             stopped = false
-            Log.e(TAG, "DSH process survived graceful and forced termination")
+            val forceStatus = (process as? ManagedHostProcess)?.forceStopStatus ?: "无受管 Host 强制终止记录"
+            failures += forceStatus
+            Log.e(TAG, "DSH process exit not confirmed: $forceStatus")
           } else {
             if (ACTIVE_PROCESS.compareAndSet(process, null)) ACTIVE_PROCESS_MODE.set(null)
             if (engineProcess === process) engineProcess = null
           }
         } catch (t: Throwable) {
           stopped = false
+          failures += (process as? ManagedHostProcess)?.forceStopStatus ?: t.javaClass.simpleName
+          if (t is InterruptedException) Thread.currentThread().interrupt()
           Log.w(TAG, "failed to stop embedded DSH process; retaining handle", t)
         }
       }
       if (!stopped) {
-        LAST_START_ERROR = "旧 DSH 进程在 SIGTERM / SIGKILL 后仍未退出，已保留进程引用并阻止重启。请在 Android 设置 → 应用 → DSH 中执行‘强行停止’，不要清除数据。"
+        LAST_START_ERROR = "尚未确认旧 DSH 进程退出，已保留进程引用并阻止重启。终止详情：" +
+          failures.distinct().joinToString("；") +
+          "。可再次重试；若仍失败，请在 Android 设置 → 应用 → DSH 中执行‘强行停止’，不要清除数据。"
       }
       stopped
     }

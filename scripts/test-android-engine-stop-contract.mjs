@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// Safeguard the Android Host stop/restart contract; real signal handling is
-// verified on-device because Java/Android Process is unavailable in Node CI.
+// Safeguard Android lifecycle integration. test-android-host-process.sh runs
+// the production Process wrapper against real TERM-resistant child processes.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 const source = p => readFileSync(new URL('../'+p,import.meta.url),'utf8')
 const manager = source('app/src/main/java/com/dshmobile/shell/EngineManager.kt')
 const activity = source('app/src/main/java/com/dshmobile/shell/MainActivity.kt')
 const service = source('app/src/main/java/com/dshmobile/shell/EngineService.kt')
+const managed = source('app/src/main/java/com/dshmobile/shell/ManagedHostProcess.java')
 const extract = (src,a,b) => {
   const start=src.indexOf(a); assert.ok(start>=0,'missing '+a)
   const end=src.indexOf(b,start+a.length); assert.ok(end>start,'missing '+b)
@@ -17,6 +18,12 @@ assert.match(stop,/synchronized\(PROCESS_LIFECYCLE_LOCK\)/)
 assert.match(stop,/STOP_GENERATION\.incrementAndGet\(\)/)
 assert.match(stop,/process\.destroy\(\)/)
 assert.match(stop,/process\.destroyForcibly\(\)/)
+// Android's base implementation may only repeat TERM; the launched object
+// must be our verified native-signal implementation, not a raw Process.
+assert.match(manager,/ManagedHostProcess\(child, identity, parentPid, ownerUid/)
+assert.match(manager,/android\.system\.Os\.kill\(pid, android\.system\.OsConstants\.SIGKILL\)/)
+assert.ok(!managed.includes('delegate.destroyForcibly('))
+assert.match(manager,/hostEnv\["NODE_OPTIONS"\] = \("--require="/)
 assert.match(stop,/if \(process\.isAlive\)/)
 assert.match(stop,/ACTIVE_PROCESS\.compareAndSet\(process, null\)/)
 assert.ok(!stop.includes('ACTIVE_PROCESS.getAndSet(null)'), 'never discard a live Host handle')
@@ -26,6 +33,10 @@ assert.match(launch,/val stopGeneration = STOP_GENERATION\.get\(\)/)
 assert.match(launch,/synchronized\(PROCESS_LIFECYCLE_LOCK\)/)
 assert.match(launch,/if \(stopGeneration != STOP_GENERATION\.get\(\)\)/)
 assert.match(launch,/if \(previous\?\.isAlive == true\)/)
+assert.match(launch,/val launched = synchronized\(PROCESS_LIFECYCLE_LOCK\)/)
+assert.match(launch,/val early = launched\.waitFor\(80, TimeUnit\.MILLISECONDS\)/)
+assert.match(launch,/ACTIVE_PROCESS\.get\(\) !== launched/)
+assert.ok(!launch.includes('engineProcess?.waitFor('), 'early-exit checks must retain the launched child identity')
 assert.ok(launch.indexOf('engineLogFile.writeText("")')>launch.indexOf('if (stopGeneration != STOP_GENERATION.get())'))
 const runtime=extract(manager,'  fun clearBrokenRuntime()','  /**\n   * Token-bearing')
 assert.match(runtime,/if \(isEngineProcessAlive\(\)\)/)
