@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Exercises the patched production argv function with an Android linker-valued
 // execPath, without executing Android paths on the build host. Pass --bundle
-// PATH to additionally validate the exact published lib/index.js artifact.
+// PATH to validate an existing published lib/index.js, or --published to pack
+// the pinned optional product package separately from the runtime graph.
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { runInNewContext } from 'node:vm'
 import { patchCodexSubagentLaunch } from './android-codex-subagent-launch-patch.mjs'
@@ -25,12 +26,48 @@ const prefix = '/data/data/com.dshmobile.shell/files/usr'
 const linker = '/apex/com.android.runtime/bin/linker64'
 const wrapper = '/data/data/com.dshmobile.shell/files/with spaces/@openai/codex/bin/codex.js'
 const marker = 'DSH_ANDROID_CODEX_SUBAGENT_NODE_LAUNCH_V1'
+const packageName = '@deepseek-ai/dsh-subagent-codex'
+const packageVersion = '0.2.2-rc.5'
 const options = process.argv.slice(2)
-if (options.length && (options.length !== 2 || options[0] !== '--bundle')) {
-  throw new Error('usage: test-android-codex-subagent-launch.mjs [--bundle PATH]')
+const publishedMode = options.length === 1 && options[0] === '--published'
+if (options.length && !publishedMode && (options.length !== 2 || options[0] !== '--bundle')) {
+  throw new Error('usage: test-android-codex-subagent-launch.mjs [--bundle PATH | --published]')
 }
 const temporary = mkdtempSync(join(tmpdir(), 'dsh-codex-launch-'))
 const entry = join(temporary, 'index.js')
+
+function packageCommand(command, args) {
+  const result = spawnSync(command, args, {
+    cwd: temporary,
+    encoding: 'utf8',
+    timeout: 60_000,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, npm_config_fetch_retries: '0', npm_config_fetch_timeout: '30000' },
+  })
+  if (result.error || result.status !== 0) {
+    throw new Error(`${command} failed: ${result.error?.message || result.stderr || result.stdout}`)
+  }
+  return result.stdout
+}
+
+function publishedBundle() {
+  const packed = JSON.parse(packageCommand('npm', [
+    'pack', `${packageName}@${packageVersion}`, '--ignore-scripts', '--json', '--pack-destination', temporary,
+  ]))
+  assert.ok(Array.isArray(packed), 'npm pack must return package metadata')
+  assert.equal(packed.length, 1, 'pack exactly the optional product package')
+  const metadata = packed[0]
+  assert.equal(metadata.name, packageName)
+  assert.equal(metadata.version, packageVersion)
+  assert.equal(typeof metadata.filename, 'string')
+  assert.equal(basename(metadata.filename), metadata.filename, 'archive must stay inside the temporary directory')
+  assert.ok(metadata.filename.endsWith('.tgz'), 'npm pack must produce a package archive')
+  packageCommand('tar', ['-xzf', join(temporary, metadata.filename), '-C', temporary])
+  const manifest = JSON.parse(readFileSync(join(temporary, 'package/package.json'), 'utf8'))
+  assert.equal(manifest.name, packageName)
+  assert.equal(manifest.version, packageVersion)
+  return join(temporary, 'package/lib/index.js')
+}
 
 function productionArgv(source, env, execPath = linker) {
   const declarations = [...source.matchAll(/^function codexAppServerArgv\(\)\s*\{[\s\S]*?^\}/gm)]
@@ -131,7 +168,8 @@ try {
   assert.equal(loadCheck({}, () => { throw new Error('spawn failed') })(valid), false)
 
   if (options.length) {
-    writeFileSync(entry, readFileSync(options[1], 'utf8'))
+    const bundle = publishedMode ? publishedBundle() : options[1]
+    writeFileSync(entry, readFileSync(bundle, 'utf8'))
     assert.equal(patchCodexSubagentLaunch(entry), 'patched', 'published bundle must expose the supported seam')
     const published = readFileSync(entry, 'utf8')
     verifyArgv(published)

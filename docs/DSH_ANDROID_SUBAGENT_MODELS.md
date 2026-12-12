@@ -36,7 +36,7 @@ Fork 的继承历史还可能包含父模型的请求记录，其优先级高于
 
 ## Codex 产品子代的边界
 
-通过已配置 LLM 提供商调用某个模型，与启动 Codex CLI 的产品子代是两条路径。本次同时修正产品子代在 Android 上将 JavaScript 入口交给 `process.execPath` 的问题：当宿主由 Android linker 启动时，该值可能是 `linker64`；现在明确选择内置 Node，再由已有进程执行桥启动。
+通过已配置 LLM 提供商调用某个模型，与启动 Codex CLI 的产品子代是两条路径。运行时组装发现已安装的 `@deepseek-ai/dsh-subagent-codex` 时，会修正其将 JavaScript 入口交给 `process.execPath` 的问题：当宿主由 Android linker 启动时，该值可能是 `linker64`；补丁明确选择内置 Node，再由已有进程执行桥启动。该产品包不在默认 Host 依赖图中，本次不改变默认安装清单。
 
 社区 Codex 订阅插件的兼容补丁也使用实际 Node 进行语法检查，保留输入、超时和输出上限。
 
@@ -64,7 +64,7 @@ node scripts/test-android-codex-subagent-launch.mjs
 node app/src/main/assets/codex-subagent-compat.mjs --self-test
 ```
 
-前三项无参测试会下载固定版本的 npm 发布包到临时目录；不会安装依赖或发起模型推理请求。也可以向它们传入已经安装的 `node_modules` 路径。Codex 测试接受 `--bundle /path/to/dsh-subagent-codex/lib/index.js`，用于验证真实发布包。
+前三项无参测试会下载固定版本的 npm 发布包到临时目录；不会安装依赖或发起模型推理请求。也可以向它们传入已经安装的 `node_modules` 路径。Codex 测试接受 `--published` 来单独下载并检查固定版本发布包，或接受 `--bundle /path/to/dsh-subagent-codex/lib/index.js` 来检查已有包；两种方式均不修改锁定的 Host 依赖图。
 
 测试执行变换后的生产路由函数，覆盖发现、同提供商和跨提供商选择、spawn/fork、精确自定义 ID、旧会话、已保存策略、错误与取消、推理强度和补丁幂等性。预设测试检查每个工具作用域仅注册一次模型发现工具。CI 另外对完整固定版本依赖图应用两次运行时补丁，并进行现有构建验证。
 

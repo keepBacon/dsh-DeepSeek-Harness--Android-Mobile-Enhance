@@ -61,7 +61,9 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/test-android-subagent-model-routing.mjs" node_modules
           node "$GITHUB_WORKSPACE/scripts/test-android-subagent-fork-model.mjs" node_modules
           node "$GITHUB_WORKSPACE/scripts/test-android-subagent-ui-presets.mjs" node_modules
-          node "$GITHUB_WORKSPACE/scripts/test-android-codex-subagent-launch.mjs" --bundle node_modules/@deepseek-ai/dsh-subagent-codex/lib/index.js
+          # Product Codex is optional and absent from the default Host graph.
+          # Check its pinned published bundle without altering that locked graph.
+          node "$GITHUB_WORKSPACE/scripts/test-android-codex-subagent-launch.mjs" --published
           # Exercise actual 0.2.2 compiled bundles before a costly ARM64
           # runtime rebuild. Keep the 0.1.5-specific contract tests separate.
           mkdir -p "$RUNNER_TEMP/dsh-android-sandbox/usr/lib"
