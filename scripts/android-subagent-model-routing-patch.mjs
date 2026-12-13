@@ -73,22 +73,27 @@ function occurrences(source, value) {
  */
 function rewriteLiveSubagentSelection(source, indexFile) {
   const markerCount = occurrences(source, LIVE_SUBAGENT_SELECTION_MARKER)
-  const matches = [...source.matchAll(/^[ 	]*const routes = subagentModelSelectionPolicy\(([^;\n]+)\);$/gm)]
-  if (markerCount === 1) {
-    if (matches.length !== 0) throw new Error(`subagent live model selection partial patch in ${indexFile}`)
+  const pattern = /^[ \t]*const routes = subagentModelSelectionPolicy\(([^;\n]+)\);$/gm
+  const matches = [...source.matchAll(pattern)]
+  if (markerCount > 0) {
+    if (matches.length !== 0) throw new Error(\`subagent live model selection partial patch in \${indexFile}\`)
     return { source, changed: false }
   }
-  if (markerCount !== 0 || matches.length !== 1) {
-    throw new Error(`subagent live model selection anchor ${matches.length > 1 ? 'ambiguous' : 'missing'} in ${indexFile}`)
+  if (matches.length === 0) {
+    throw new Error(\`subagent live model selection anchor missing in \${indexFile}\`)
   }
-  const original = matches[0][0]
-  const indent = original.match(/^[ \t]*/)?.[0] ?? '\t'
-  const projectionCall = matches[0][1]
-  const replacement = [
-    `${indent}// ${LIVE_SUBAGENT_SELECTION_MARKER}: ignore stale Session policy events; sample the live Host setting.`,
-    `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? void 0 : subagentModelSelectionPolicy(${projectionCall});`,
-  ].join('\n')
-  return { source: source.replace(original, replacement), changed: true }
+  let replaced = 0
+  const output = source.replace(pattern, (_original, projectionCall, offset, whole) => {
+    const lineStart = whole.lastIndexOf('\n', offset - 1) + 1
+    const indent = whole.slice(lineStart, offset)
+    replaced += 1
+    return [
+      \`\${indent}// \${LIVE_SUBAGENT_SELECTION_MARKER}: Android may select any registered model; adapter preflight remains mandatory.\`,
+      \`\${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? void 0 : subagentModelSelectionPolicy(\${projectionCall});\`,
+    ].join('\n')
+  })
+  if (replaced !== matches.length) throw new Error(\`subagent live model selection replacement count mismatch in \${indexFile}\`)
+  return { source: output, changed: true }
 }
 
 function assertSyntax(source, indexFile) {
