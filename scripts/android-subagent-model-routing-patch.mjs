@@ -1,15 +1,17 @@
 /**
  * Android-only model selection for the published in-process subagent tool.
  *
- * A missing durable Session policy means all configured LLM routes on Android.
- * Explicit policies and the upstream live-adapter preflight remain authoritative.
- * Keep this separate from profile migrations: existing no-policy Sessions must
- * work without rewriting their history or the user's provider configuration.
+ * Android reads the live Host model-selection setting on every discovery and
+ * delegation. Disabled means all registered LLM routes are available, including
+ * in Sessions carrying an older durable allowlist event. Enabled means the
+ * current allowlist is authoritative. The upstream adapter preflight still
+ * validates every selected provider/model pair before a child is created.
  */
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
 
 export const SUBAGENT_MODEL_ROUTING_MARKER = 'DSH_ANDROID_SUBAGENT_MODEL_ROUTING_V1'
+export const LIVE_SUBAGENT_SELECTION_MARKER = 'DSH_ANDROID_SUBAGENT_LIVE_MODEL_SELECTION_V1'
 
 // These are exact anchors from @deepseek-ai/dsh-tool-subagent@0.2.2-rc.5.
 // A changed bundle fails the mandatory build patch instead of shipping a
@@ -64,6 +66,33 @@ function occurrences(source, value) {
   return source.split(value).length - 1
 }
 
+/**
+ * Backport the current-settings behavior from newer DSH releases.
+ * The released Android package records an allowlist in each Session. Reading
+ * the live Host setting here makes disabling the restriction immediately
+ * effective for old Sessions, without editing or migrating their event logs.
+ */
+function rewriteLiveSubagentSelection(source, indexFile) {
+  const markerCount = occurrences(source, LIVE_SUBAGENT_SELECTION_MARKER)
+  const matches = [...source.matchAll(/^[ 	]*const routes = subagentModelSelectionPolicy\(([^;\n]+)\);$/gm)]
+  if (markerCount === 1) {
+    if (matches.length !== 0) throw new Error(`subagent live model selection partial patch in ${indexFile}`)
+    return { source, changed: false }
+  }
+  if (markerCount !== 0 || matches.length !== 1) {
+    throw new Error(`subagent live model selection anchor ${matches.length > 1 ? 'ambiguous' : 'missing'} in ${indexFile}`)
+  }
+  const original = matches[0][0]
+  const indent = original.match(/^[ \t]*/)?.[0] ?? '\\t'
+  const projectionCall = matches[0][1]
+  const replacement = [
+    `${indent}// ${LIVE_SUBAGENT_SELECTION_MARKER}: ignore stale Session policy events; sample the live Host setting.`,
+    `${indent}const selection = process.env.DSH_ANDROID_STANDALONE === "1" ? ctx.get("subagentModelSelection")?.current?.() : void 0;`,
+    `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? (selection?.enabled === true ? selection.allowedModels : void 0) : subagentModelSelectionPolicy(${projectionCall});`,
+  ].join('\\n')
+  return { source: source.replace(original, replacement), changed: true }
+}
+
 function assertSyntax(source, indexFile) {
   const result = spawnSync(process.execPath, ['--input-type=module', '--check'], {
     input: source,
@@ -96,13 +125,14 @@ export function patchSubagentModelRouting(indexFile) {
       throw new Error(`subagent model routing anchor ${beforeCount > 1 ? 'ambiguous' : 'missing'}: ${rewrite.name} in ${indexFile}`)
     }
   }
-  if (already) {
-    assertSyntax(source, indexFile)
-    return 'already'
-  }
   let output = source
-  for (const rewrite of rewrites) output = output.replace(rewrite.before, rewrite.after)
+  if (!already) {
+    for (const rewrite of rewrites) output = output.replace(rewrite.before, rewrite.after)
+  }
+  const live = rewriteLiveSubagentSelection(output, indexFile)
+  output = live.source
   assertSyntax(output, indexFile)
+  if (already && !live.changed) return 'already'
   fs.writeFileSync(indexFile, output)
   return 'patched'
 }
