@@ -116,11 +116,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       'When enabled, agents can choose a provider, model, and reasoning effort for each Subagent from the authorized models below. Applies only to new sessions.',
-      'On Android, new sessions may explicitly choose only the models below. Existing sessions and their children keep their saved model policy.',
+      'When restrictions are enabled, all sessions—including existing sessions and their children—may explicitly choose only the models below. When disabled, all sessions may choose any configured model.',
     ],
     subagentModelSelectionOff: [
       "Subagents use configured defaults or inherit the parent agent's model. Saved model choices are retained.",
-      'On Android, new sessions may choose any configured model. Without an explicit choice, Subagents use configured defaults or inherit the parent model. Existing session restrictions and saved choices are retained.',
+      'When restrictions are disabled, all sessions—including existing sessions and their children—may explicitly choose any configured model. Without an explicit choice, Subagents use configured defaults or inherit the parent model. When enabled, the allowlist applies to every session.',
     ],
   },
   zh: {
@@ -130,11 +130,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       '开启后，Agent 可以从下方授权模型中，为每个子智能体选择提供方、模型和推理强度。仅影响新会话。',
-      'Android 新会话仅可显式选择下方模型。已有会话及其子代继续使用该会话已保存的模型策略。',
+      '开启限制后，所有会话（包括已有会话及其子代）都只能显式选择下方授权模型。关闭限制后，所有会话都可选择任意已配置模型。',
     ],
     subagentModelSelectionOff: [
       '关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型；已选模型会保留。',
-      'Android 新会话默认可选择任何已配置模型；未指定时使用配置的默认模型或继承父模型。已有会话的模型限制继续生效，已选模型会保留。',
+      '关闭限制后，所有会话（包括已有会话及其子代）都可显式选择任意已配置模型；未指定时使用配置的默认模型或继承父模型。开启限制后，所有会话都遵循下方授权列表。',
     ],
   },
   ja: {
@@ -144,11 +144,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       '有効にすると、エージェントは以下の許可されたモデルからサブエージェントごとにプロバイダー、モデル、推論強度を選択できます。新しいセッションにのみ適用されます。',
-      'Android の新規セッションでは、以下のモデルのみ明示的に選択できます。既存セッションとその子は、保存済みのモデルポリシーを引き継ぎます。',
+      '制限を有効にすると、既存セッションとその子を含むすべてのセッションで、以下のモデルのみ明示的に選択できます。無効にすると、すべてのセッションで設定済みの任意のモデルを選択できます。',
     ],
     subagentModelSelectionOff: [
       'サブエージェントは設定済みのデフォルトを使用するか、親エージェントのモデルを継承します。保存済みのモデル選択は保持されます。',
-      'Android の新規セッションでは設定済みの任意のモデルを選択できます。未指定の場合はデフォルトまたは親のモデルを使います。既存セッションの制限と保存済みの選択は保持されます。',
+      '制限が無効な場合、既存セッションとその子を含むすべてのセッションで、設定済みの任意のモデルを明示的に選択できます。未指定の場合はデフォルトまたは親のモデルを使います。制限が有効な場合、許可リストはすべてのセッションに適用されます。',
     ],
   },
   es: {
@@ -158,11 +158,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       'Cuando está habilitado, los agentes pueden elegir un proveedor, modelo y esfuerzo de razonamiento para cada subagente entre los modelos autorizados a continuación. Aplica sólo para sesiones nuevas.',
-      'En Android, las sesiones nuevas solo pueden elegir explícitamente los modelos de abajo. Las sesiones existentes y sus subagentes conservan su política de modelos guardada.',
+      'Cuando las restricciones están activadas, todas las sesiones, incluidas las existentes y sus subagentes, solo pueden elegir explícitamente los modelos de abajo. Cuando están desactivadas, todas pueden elegir cualquier modelo configurado.',
     ],
     subagentModelSelectionOff: [
       'Los subagentes utilizan valores predeterminados configurados o heredan el modelo del agente principal. Las opciones de modelo guardadas se conservan.',
-      'En Android, las sesiones nuevas pueden elegir cualquier modelo configurado. Sin una elección explícita, se usa el modelo predeterminado o el del agente principal. Se conservan las restricciones de las sesiones existentes y las opciones guardadas.',
+      'Cuando las restricciones están desactivadas, todas las sesiones, incluidas las existentes y sus subagentes, pueden elegir cualquier modelo configurado. Sin una elección explícita, se usa el modelo predeterminado o el del agente principal. Cuando están activadas, la lista permitida se aplica a todas las sesiones.',
     ],
   },
   fr: {
@@ -172,11 +172,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       "Lorsque cette option est activée, les agents peuvent choisir un fournisseur, un modèle et un effort de raisonnement pour chaque sous-agent parmi les modèles autorisés ci-dessous. S'applique uniquement aux nouvelles sessions.",
-      'Sur Android, les nouvelles sessions peuvent choisir explicitement uniquement les modèles ci-dessous. Les sessions existantes et leurs sous-agents conservent leur politique de modèles enregistrée.',
+      'Lorsque les restrictions sont activées, toutes les sessions, y compris les sessions existantes et leurs sous-agents, ne peuvent choisir explicitement que les modèles ci-dessous. Lorsqu'elles sont désactivées, toutes les sessions peuvent choisir n'importe quel modèle configuré.',
     ],
     subagentModelSelectionOff: [
       "Les sous-agents utilisent les valeurs par défaut configurées ou héritent du modèle de l'agent parent. Les choix de modèles enregistrés sont conservés.",
-      'Sur Android, les nouvelles sessions peuvent choisir tout modèle configuré. Sans choix explicite, le modèle par défaut ou celui du parent est utilisé. Les restrictions des sessions existantes et les choix enregistrés sont conservés.',
+      'Lorsque les restrictions sont désactivées, toutes les sessions, y compris les sessions existantes et leurs sous-agents, peuvent choisir n'importe quel modèle configuré. Sans choix explicite, le modèle par défaut ou celui du parent est utilisé. Lorsqu'elles sont activées, la liste autorisée s'applique à toutes les sessions.',
     ],
   },
   de: {
@@ -186,11 +186,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       'Wenn diese Option aktiviert ist, können Agenten aus den unten aufgeführten autorisierten Modellen einen Anbieter, ein Modell und einen Argumentationsaufwand für jeden Subagenten auswählen. Gilt nur für neue Sitzungen.',
-      'Unter Android können neue Sitzungen nur die unten aufgeführten Modelle ausdrücklich auswählen. Bestehende Sitzungen und ihre Subagenten behalten ihre gespeicherte Modellrichtlinie.',
+      'Wenn Beschränkungen aktiviert sind, können alle Sitzungen – einschließlich bestehender Sitzungen und ihrer Subagenten – ausdrücklich nur die unten aufgeführten Modelle auswählen. Wenn sie deaktiviert sind, können alle Sitzungen jedes konfigurierte Modell auswählen.',
     ],
     subagentModelSelectionOff: [
       'Subagenten verwenden konfigurierte Standardwerte oder erben das Modell des übergeordneten Agenten. Gespeicherte Modellauswahlen bleiben erhalten.',
-      'Unter Android können neue Sitzungen jedes konfigurierte Modell wählen. Ohne ausdrückliche Auswahl wird das Standardmodell oder das Modell des übergeordneten Agenten verwendet. Bestehende Sitzungsbeschränkungen und gespeicherte Auswahlen bleiben erhalten.',
+      'Wenn Beschränkungen deaktiviert sind, können alle Sitzungen – einschließlich bestehender Sitzungen und ihrer Subagenten – jedes konfigurierte Modell auswählen. Ohne ausdrückliche Auswahl wird das Standardmodell oder das Modell des übergeordneten Agenten verwendet. Wenn sie aktiviert sind, gilt die Zulassungsliste für alle Sitzungen.',
     ],
   },
   ru: {
@@ -200,11 +200,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       'Если этот параметр включен, агенты могут выбирать поставщика, модель и усилия по обоснованию для каждого субагента из авторизованных моделей, указанных ниже. Применяется только к новым сеансам.',
-      'В Android новые сеансы могут явно выбирать только модели ниже. Существующие сеансы и их субагенты сохраняют записанную политику моделей.',
+      'Когда ограничения включены, все сеансы, включая существующие и их субагентов, могут явно выбирать только модели ниже. Когда они отключены, все сеансы могут выбирать любую настроенную модель.',
     ],
     subagentModelSelectionOff: [
       'Субагенты используют настроенные значения по умолчанию или наследуют модель родительского агента. Сохраненные варианты моделей сохраняются.',
-      'В Android новые сеансы могут выбирать любую настроенную модель. Без явного выбора используется модель по умолчанию или модель родителя. Ограничения существующих сеансов и сохраненные варианты выбора остаются в силе.',
+      'Когда ограничения отключены, все сеансы, включая существующие и их субагентов, могут выбирать любую настроенную модель. Без явного выбора используется модель по умолчанию или модель родителя. Когда ограничения включены, список разрешенных моделей действует для всех сеансов.',
     ],
   },
   pt: {
@@ -214,11 +214,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       'Quando ativado, os agentes podem escolher um provedor, um modelo e um esforço de raciocínio para cada subagente dentre os modelos autorizados abaixo. Aplica-se apenas a novas sessões.',
-      'No Android, novas sessões só podem escolher explicitamente os modelos abaixo. Sessões existentes e seus subagentes mantêm a política de modelos salva.',
+      'Quando as restrições estão ativadas, todas as sessões, incluindo as existentes e seus subagentes, só podem escolher explicitamente os modelos abaixo. Quando estão desativadas, todas as sessões podem escolher qualquer modelo configurado.',
     ],
     subagentModelSelectionOff: [
       'Os subagentes usam padrões configurados ou herdam o modelo do agente pai. As opções de modelo salvas são mantidas.',
-      'No Android, novas sessões podem escolher qualquer modelo configurado. Sem escolha explícita, usa-se o modelo padrão ou o modelo do agente pai. As restrições das sessões existentes e as escolhas salvas são mantidas.',
+      'Quando as restrições estão desativadas, todas as sessões, incluindo as existentes e seus subagentes, podem escolher qualquer modelo configurado. Sem escolha explícita, usa-se o modelo padrão ou o modelo do agente pai. Quando estão ativadas, a lista de permissões aplica-se a todas as sessões.',
     ],
   },
 }
