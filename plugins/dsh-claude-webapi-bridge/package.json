@@ -1,11 +1,11 @@
 {
   "name": "dsh-claude-webapi-bridge",
   "version": "0.1.0",
-  "description": "Adds a Claude WebAPI OpenAI-compatible gateway route to DSH 0.2.2-rc.5.",
+  "description": "为 DSH 注册 claude-webapi OpenAI 兼容网关与 Claude Web 模型。",
   "type": "module",
   "license": "MIT",
   "files": [
-    "client.js",
+    "package.json",
     "cordis.patch.yml",
     "README.md",
     "test/verify.mjs"
@@ -14,23 +14,19 @@
     "test": "node ./test/verify.mjs"
   },
   "exports": {
-    "./client": "./client.js",
-    "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "engines": {
+    "dsh": "0.2.2-rc.5"
   },
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-plugin-manager"
-      ]
+      "patch": "./cordis.patch.yml",
+      "listedByDefault": false
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-client-ui-plugin-manager": "0.2.2-rc.5",
     "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.5"
   }
 }
