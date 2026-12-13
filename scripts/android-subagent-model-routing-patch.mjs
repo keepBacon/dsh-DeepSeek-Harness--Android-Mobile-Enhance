@@ -82,12 +82,12 @@ function rewriteLiveSubagentSelection(source, indexFile) {
     throw new Error(`subagent live model selection anchor ${matches.length > 1 ? 'ambiguous' : 'missing'} in ${indexFile}`)
   }
   const original = matches[0][0]
-  const indent = original.match(/^[ \t]*/)?.[0] ?? '\\t'
+  const indent = original.match(/^[ \t]*/)?.[0] ?? '\t'
   const projectionCall = matches[0][1]
   const replacement = [
     `${indent}// ${LIVE_SUBAGENT_SELECTION_MARKER}: ignore stale Session policy events; sample the live Host setting.`,
     `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? void 0 : subagentModelSelectionPolicy(${projectionCall});`,
-  ].join('\\n')
+  ].join('\n')
   return { source: source.replace(original, replacement), changed: true }
 }
 
