@@ -1,0 +1,32 @@
+{
+  "name": "dsh-claude-webapi-bridge",
+  "version": "0.1.0",
+  "description": "为 DSH 注册 claude-webapi OpenAI 兼容网关与 Claude Web 模型。",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "package.json",
+    "cordis.patch.yml",
+    "README.md",
+    "test/verify.mjs"
+  ],
+  "scripts": {
+    "test": "node ./test/verify.mjs"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "engines": {
+    "dsh": "0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "listedByDefault": false
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.5"
+  }
+}
