@@ -1,15 +1,16 @@
 /**
  * Android-only model selection for the published in-process subagent tool.
  *
- * A missing durable Session policy means all configured LLM routes on Android.
- * Explicit policies and the upstream live-adapter preflight remain authoritative.
- * Keep this separate from profile migrations: existing no-policy Sessions must
- * work without rewriting their history or the user's provider configuration.
+ * Android permits every currently registered LLM route for explicit child
+ * selection. This deliberately overrides old per-Session allowlist events;
+ * the live adapter preflight still validates provider/model identity and
+ * reasoning support before a child is created.
  */
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
 
 export const SUBAGENT_MODEL_ROUTING_MARKER = 'DSH_ANDROID_SUBAGENT_MODEL_ROUTING_V1'
+export const LIVE_SUBAGENT_SELECTION_MARKER = 'DSH_ANDROID_SUBAGENT_LIVE_MODEL_SELECTION_V1'
 
 // These are exact anchors from @deepseek-ai/dsh-tool-subagent@0.2.2-rc.5.
 // A changed bundle fails the mandatory build patch instead of shipping a
@@ -64,6 +65,37 @@ function occurrences(source, value) {
   return source.split(value).length - 1
 }
 
+/**
+ * Remove the stale per-Session allowlist from Android route selection.
+ * The upstream tool still validates the selected route against the live LLM
+ * adapter immediately before activation, so this does not bypass provider
+ * registration, model resolution, credentials, or reasoning validation.
+ */
+function rewriteLiveSubagentSelection(source, indexFile) {
+  const markerCount = occurrences(source, LIVE_SUBAGENT_SELECTION_MARKER)
+  const pattern = /^[ \t]*const routes = subagentModelSelectionPolicy\(([^;\n]+)\);$/gm
+  const matches = [...source.matchAll(pattern)]
+  if (markerCount > 0) {
+    if (matches.length !== 0) throw new Error(`subagent live model selection partial patch in ${indexFile}`)
+    return { source, changed: false }
+  }
+  if (matches.length === 0) {
+    throw new Error(`subagent live model selection anchor missing in ${indexFile}`)
+  }
+  let replaced = 0
+  const output = source.replace(pattern, (_original, projectionCall, offset, whole) => {
+    const lineStart = whole.lastIndexOf('\n', offset - 1) + 1
+    const indent = whole.slice(lineStart, offset)
+    replaced += 1
+    return [
+      `${indent}// ${LIVE_SUBAGENT_SELECTION_MARKER}: Android may select any registered model; adapter preflight remains mandatory.`,
+      `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? void 0 : subagentModelSelectionPolicy(${projectionCall});`,
+    ].join('\n')
+  })
+  if (replaced !== matches.length) throw new Error(`subagent live model selection replacement count mismatch in ${indexFile}`)
+  return { source: output, changed: true }
+}
+
 function assertSyntax(source, indexFile) {
   const result = spawnSync(process.execPath, ['--input-type=module', '--check'], {
     input: source,
@@ -96,13 +128,14 @@ export function patchSubagentModelRouting(indexFile) {
       throw new Error(`subagent model routing anchor ${beforeCount > 1 ? 'ambiguous' : 'missing'}: ${rewrite.name} in ${indexFile}`)
     }
   }
-  if (already) {
-    assertSyntax(source, indexFile)
-    return 'already'
-  }
   let output = source
-  for (const rewrite of rewrites) output = output.replace(rewrite.before, rewrite.after)
+  if (!already) {
+    for (const rewrite of rewrites) output = output.replace(rewrite.before, rewrite.after)
+  }
+  const live = rewriteLiveSubagentSelection(output, indexFile)
+  output = live.source
   assertSyntax(output, indexFile)
+  if (already && !live.changed) return 'already'
   fs.writeFileSync(indexFile, output)
   return 'patched'
 }

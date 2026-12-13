@@ -83,6 +83,7 @@ function loadProductionModule(source, androidFlag) {
 const FLASH = 'deepseek-v4.1-flash'
 const PRO = 'deepseek-v4-pro'
 const CUSTOM = 'custom-chat'
+const CODEX = 'gpt-5.6-luna'
 const EXACT = 'tenant/research:model-v2'
 const parentRoute = { provider: 'aggregate', model: FLASH, reasoningEffort: 'high' }
 const reasoning = {
@@ -96,11 +97,13 @@ async function harness(source, options = {}) {
   const providers = [
     { id: 'aggregate', name: 'Aggregate' },
     { id: 'custom', name: 'Custom Provider' },
+    { id: 'openai-codex', name: 'ChatGPT subscription' },
     { id: 'empty', name: 'Empty Provider' },
   ]
   const advertised = {
     aggregate: [{ id: FLASH, name: 'Flash', reasoning }, { id: PRO, name: 'Pro', reasoning }],
     custom: [{ id: CUSTOM, name: 'Custom Chat', reasoning }],
+    'openai-codex': [{ id: CODEX, name: 'GPT-5.6 Luna', reasoning }],
     empty: [],
   }
   const calls = { providerLists: 0, modelLists: [], modelResolutions: [], preflights: [] }
@@ -207,10 +210,11 @@ async function runBehaviorTests(source) {
 
   await test('existing no-policy Android Session discovers every registered provider and advertised model', async () => {
     const h = await harness(source)
-    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nempty — Empty Provider')
+    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nopenai-codex — ChatGPT subscription\nempty — Empty Provider')
     assert.deepEqual(h.calls.modelLists, [], 'provider discovery must not fetch every catalog')
     assert.match(await h.list({ provider: 'aggregate' }), new RegExp(`aggregate/${FLASH}.*\\naggregate/${PRO}`))
     assert.match(await h.list({ provider: 'custom' }), new RegExp(`custom/${CUSTOM}`))
+    assert.match(await h.list({ provider: 'openai-codex' }), new RegExp(`openai-codex/${CODEX}`))
     assert.equal(await h.list({ provider: 'empty' }), '(no advertised models for empty)')
     assert.equal(h.session.routePolicy, null, 'discovery must not rewrite existing Session policy')
     assert.equal(h.session.firstLiveSeq, 25)
@@ -246,9 +250,9 @@ async function runBehaviorTests(source) {
     }
   })
 
-  await test('explicit allowlists stay authoritative for discovery and execution, including empty policy', async () => {
+  await test('non-Android explicit allowlists stay authoritative for discovery and execution, including empty policy', async () => {
     const policy = [{ provider: 'aggregate', model: PRO }, { provider: 'custom', model: EXACT }]
-    const h = await harness(source, { policy })
+    const h = await harness(source, { policy, androidFlag: '0' })
     assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider')
     assert.equal(await h.list({ provider: 'aggregate' }), `aggregate/${PRO} — Pro`)
     assert.equal(await h.list({ provider: 'custom' }), '(no advertised models for custom)')
@@ -260,7 +264,7 @@ async function runBehaviorTests(source) {
     await assert.rejects(h.delegate({ provider: 'aggregate', model: FLASH }), /not allowed for this Session/)
     assert.equal(h.calls.preflights.length, preflightCount, 'denied routes must not reach the adapter')
     assert.deepEqual(h.session.routePolicy, policy)
-    const empty = await harness(source, { policy: [] })
+    const empty = await harness(source, { policy: [], androidFlag: '0' })
     assert.equal(await empty.list({}), '(no LLM providers)')
     await assert.rejects(empty.list({ provider: 'aggregate' }), /not allowed for this Session/)
     await assert.rejects(empty.delegate({ provider: 'aggregate', model: FLASH }), /not allowed for this Session/)
@@ -269,6 +273,21 @@ async function runBehaviorTests(source) {
     assert.throws(() => empty.module.subagentModelSelectionProjectionDefinition.apply(null, {
       type: 'subagent/model-selection-policy', data: { allowedModels: [] },
     }), /requires at least one route/)
+  })
+
+  await test('Android ignores stale Session allowlists and exposes every registered provider, including Codex subscription', async () => {
+    const stalePolicy = [{ provider: 'aggregate', model: FLASH }]
+    const h = await harness(source, { policy: stalePolicy })
+    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nopenai-codex — ChatGPT subscription\nempty — Empty Provider')
+    assert.match(await h.list({ provider: 'openai-codex' }), new RegExp(`openai-codex/${CODEX}`))
+    await h.delegate({ provider: 'openai-codex', model: CODEX, reasoning_effort: 'high' })
+    assert.deepEqual(h.calls.preflights, [{ provider: 'openai-codex', model: CODEX, reasoningEffort: 'high' }])
+    assert.equal(h.starts[0].agentOptions.provider, 'openai-codex')
+    assert.equal(h.starts[0].agentOptions.model, CODEX)
+    assert.deepEqual(h.session.routePolicy, stalePolicy, 'old Session history is not rewritten')
+    const unknown = await harness(source, { policy: [] })
+    await assert.rejects(unknown.delegate({ provider: 'openai-codex', model: 'not-a-real-model' }), /unknown model/)
+    assert.equal(unknown.starts.length, 0, 'live adapter preflight still rejects unsupported model IDs')
   })
 
   await test('non-Android environments preserve upstream parent-only discovery and authorization', async () => {
@@ -286,7 +305,7 @@ async function runBehaviorTests(source) {
 
   await test('unknown providers, unsupported models, provider errors, and bad effort cannot start a child', async () => {
     const h = await harness(source)
-    await assert.rejects(h.list({ provider: 'missing' }), /not registered; available providers: aggregate, custom, empty/)
+    await assert.rejects(h.list({ provider: 'missing' }), /not registered; available providers: aggregate, custom, openai-codex, empty/)
     await assert.rejects(h.list({ provider: 'custom', model: 'missing' }), /unknown model/)
     await assert.rejects(h.delegate({ provider: 'missing', model: CUSTOM }), /not registered/)
     await assert.rejects(h.delegate({ provider: 'custom', model: 'missing' }), /unknown model/)
