@@ -253,8 +253,8 @@ try {
     for (const key of changedKeys) assert.match(dictionary[key], /Android/, `${locale}.${key}: Android scope is explicit`)
   }
   assert.match(textContent(patched.render('zh')), /默认可选择任何已配置模型/)
-  assert.match(textContent(patched.render('zh')), /已有会话的模型限制继续生效/)
-  assert.match(textContent(patched.render('en')), /Without an explicit choice/)
+  assert.match(textContent(patched.render('zh')), /所有会话.*都遵循下方授权列表/)
+  assert.match(textContent(patched.render('en')), /all sessions.*any configured model/i)
   assert.deepEqual(patched.saved(), original.saved(), 'copy changes do not silently change policy preferences')
 
   patched.face.toggleEnabled()
