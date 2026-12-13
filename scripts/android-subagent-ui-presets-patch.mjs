@@ -172,11 +172,11 @@ const COPY = {
     ],
     subagentModelSelectionChoose: [
       "Lorsque cette option est activée, les agents peuvent choisir un fournisseur, un modèle et un effort de raisonnement pour chaque sous-agent parmi les modèles autorisés ci-dessous. S'applique uniquement aux nouvelles sessions.",
-      'Sur Android, toutes les sessions, y compris les sessions existantes et leurs sous-agents, peuvent choisir n'importe quel modèle configuré. La liste ci-dessous ne restreint pas la sélection des modèles sur Android.',
+      "Sur Android, toutes les sessions, y compris les sessions existantes et leurs sous-agents, peuvent choisir n'importe quel modèle configuré. La liste ci-dessous ne restreint pas la sélection des modèles sur Android.",
     ],
     subagentModelSelectionOff: [
       "Les sous-agents utilisent les valeurs par défaut configurées ou héritent du modèle de l'agent parent. Les choix de modèles enregistrés sont conservés.",
-      'Sur Android, toutes les sessions, y compris les sessions existantes et leurs sous-agents, peuvent choisir n'importe quel modèle configuré. Sans choix explicite, le modèle par défaut ou celui du parent est utilisé.',
+      "Sur Android, toutes les sessions, y compris les sessions existantes et leurs sous-agents, peuvent choisir n'importe quel modèle configuré. Sans choix explicite, le modèle par défaut ou celui du parent est utilisé.",
     ],
   },
   de: {
