@@ -254,7 +254,7 @@ try {
   }
   assert.match(patched.dictionaries.zh.subagentModelSelectionOff, /所有会话.*任意已配置模型/)
   assert.match(patched.dictionaries.zh.subagentModelSelectionChoose, /下方列表不会限制 Android 的模型选择/)
-  assert.match(patched.dictionaries.en.subagentModelSelectionOff, /all sessions.*any configured model/i)
+  assert.match(patched.dictionaries.en.subagentModelSelectionOff, /Android always allows every configured model for all sessions/i)
   assert.deepEqual(patched.saved(), original.saved(), 'copy changes do not silently change policy preferences')
 
   patched.face.toggleEnabled()
