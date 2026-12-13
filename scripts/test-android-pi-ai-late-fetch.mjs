@@ -28,6 +28,11 @@ try {
     '  }',
     '}',
     'export function mapStopReason(message, contextWindow) { return { kind: "stop" } }',
+    'async function discoverModels() {',
+    '  let response',
+    '  response = await fetch(url, { method: "GET" })',
+    '  throw new Error(`could not reach ${url}`)',
+    '}',
     '',
   ].join('\n'))
 
