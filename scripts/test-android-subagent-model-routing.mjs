@@ -305,7 +305,7 @@ async function runBehaviorTests(source) {
 
   await test('unknown providers, unsupported models, provider errors, and bad effort cannot start a child', async () => {
     const h = await harness(source)
-    await assert.rejects(h.list({ provider: 'missing' }), /not registered; available providers: aggregate, custom, empty/)
+    await assert.rejects(h.list({ provider: 'missing' }), /not registered; available providers: aggregate, custom, openai-codex, empty/)
     await assert.rejects(h.list({ provider: 'custom', model: 'missing' }), /unknown model/)
     await assert.rejects(h.delegate({ provider: 'missing', model: CUSTOM }), /not registered/)
     await assert.rejects(h.delegate({ provider: 'custom', model: 'missing' }), /unknown model/)
