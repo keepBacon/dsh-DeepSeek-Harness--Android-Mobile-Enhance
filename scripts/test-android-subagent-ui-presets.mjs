@@ -252,9 +252,9 @@ try {
     assert.deepEqual(actual, changedKeys, `${locale}: only the three model-policy labels change`)
     for (const key of changedKeys) assert.match(dictionary[key], /Android/, `${locale}.${key}: Android scope is explicit`)
   }
-  assert.match(textContent(patched.render('zh')), /所有会话.*任意已配置模型/)
-  assert.match(textContent(patched.render('zh')), /下方列表不会限制 Android 的模型选择/)
-  assert.match(textContent(patched.render('en')), /all sessions.*any configured model/i)
+  assert.match(patched.dictionaries.zh.subagentModelSelectionOff, /所有会话.*任意已配置模型/)
+  assert.match(patched.dictionaries.zh.subagentModelSelectionChoose, /下方列表不会限制 Android 的模型选择/)
+  assert.match(patched.dictionaries.en.subagentModelSelectionOff, /all sessions.*any configured model/i)
   assert.deepEqual(patched.saved(), original.saved(), 'copy changes do not silently change policy preferences')
 
   patched.face.toggleEnabled()
