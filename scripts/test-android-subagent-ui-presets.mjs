@@ -253,7 +253,7 @@ try {
     for (const key of changedKeys) assert.match(dictionary[key], /Android/, `${locale}.${key}: Android scope is explicit`)
   }
   assert.match(textContent(patched.render('zh')), /所有会话.*任意已配置模型/)
-  assert.match(textContent(patched.render('zh')), /所有会话.*下方授权列表/)
+  assert.match(textContent(patched.render('zh')), /下方列表不会限制 Android 的模型选择/)
   assert.match(textContent(patched.render('en')), /all sessions.*any configured model/i)
   assert.deepEqual(patched.saved(), original.saved(), 'copy changes do not silently change policy preferences')
 
@@ -261,7 +261,7 @@ try {
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(patched.state().enabled, true)
   assert.equal(patched.state().candidates.length, 2, 'the upstream catalog still spans configured providers')
-  assert.match(textContent(patched.render('zh')), /只能显式选择下方授权模型/)
+  assert.match(textContent(patched.render('zh')), /Android 始终允许所有会话/)
   patched.face.save()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(patched.saved(), { enabled: true, allowedModels: [{ provider: 'aggregate', model: 'parent-model' }] })
