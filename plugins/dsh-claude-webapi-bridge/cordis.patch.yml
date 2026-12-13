@@ -1,0 +1,16 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      claude-webapi:
+        displayName: Claude WebAPI
+        apiKeyEnv: CLAUDE_WEBAPI_GATEWAY_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:8081/v1
+        retryPolicy:
+          mode: normal
+          maxRetries: 0
+        models:
+          - id: claude-sonnet-4-6
+            name: Claude Sonnet 4.6
+            contextWindow: 200000
+            maxTokens: 8192
