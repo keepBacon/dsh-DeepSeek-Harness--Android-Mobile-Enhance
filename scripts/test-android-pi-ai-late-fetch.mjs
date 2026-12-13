@@ -27,6 +27,7 @@ try {
     '    maxRetries: 0,',
     '  }',
     '}',
+    'export function mapStopReason(message, contextWindow) { return { kind: "stop" } }',
     '',
   ].join('\n'))
 
