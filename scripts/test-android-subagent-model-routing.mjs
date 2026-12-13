@@ -210,7 +210,7 @@ async function runBehaviorTests(source) {
 
   await test('existing no-policy Android Session discovers every registered provider and advertised model', async () => {
     const h = await harness(source)
-    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nempty — Empty Provider')
+    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nopenai-codex — ChatGPT subscription\nempty — Empty Provider')
     assert.deepEqual(h.calls.modelLists, [], 'provider discovery must not fetch every catalog')
     assert.match(await h.list({ provider: 'aggregate' }), new RegExp(`aggregate/${FLASH}.*\\naggregate/${PRO}`))
     assert.match(await h.list({ provider: 'custom' }), new RegExp(`custom/${CUSTOM}`))
@@ -278,7 +278,7 @@ async function runBehaviorTests(source) {
   await test('Android ignores stale Session allowlists and exposes every registered provider, including Codex subscription', async () => {
     const stalePolicy = [{ provider: 'aggregate', model: FLASH }]
     const h = await harness(source, { policy: stalePolicy })
-    assert.equal(await h.list({}), 'aggregate — Aggregate\\ncustom — Custom Provider\\nopenai-codex — ChatGPT subscription\\nempty — Empty Provider')
+    assert.equal(await h.list({}), 'aggregate — Aggregate\ncustom — Custom Provider\nopenai-codex — ChatGPT subscription\nempty — Empty Provider')
     assert.match(await h.list({ provider: 'openai-codex' }), new RegExp(`openai-codex/${CODEX}`))
     await h.delegate({ provider: 'openai-codex', model: CODEX, reasoning_effort: 'high' })
     assert.deepEqual(h.calls.preflights, [{ provider: 'openai-codex', model: CODEX, reasoningEffort: 'high' }])
