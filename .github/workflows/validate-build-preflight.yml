@@ -242,6 +242,7 @@ jobs:
           node app/src/main/assets/codex-relay-tdz-compat.mjs --self-test
           node --check app/src/main/assets/codex-subagent-compat.mjs
           node app/src/main/assets/codex-subagent-compat.mjs --self-test
+          node scripts/test-android-pi-ai-late-fetch.mjs
           node scripts/test-android-subagent-model-routing.mjs
           node scripts/test-android-subagent-fork-model.mjs
           node scripts/test-android-subagent-ui-presets.mjs

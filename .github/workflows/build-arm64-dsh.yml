@@ -43,6 +43,7 @@ on:
       - 'scripts/dsh-android-sandbox-runner.sh'
       - 'scripts/embed-termux-tools.sh'
       - 'scripts/android-runtime-patch.mjs'
+      - 'scripts/test-android-pi-ai-late-fetch.mjs'
       - 'scripts/android-subagent-model-routing-patch.mjs'
       - 'scripts/android-subagent-fork-model-patch.mjs'
       - 'scripts/android-subagent-ui-presets-patch.mjs'

@@ -276,6 +276,42 @@ function checkPatchedJavaScript(file) {
   if (result.status !== 0) throw new Error(`patched JavaScript failed syntax check: ${file}\n${result.stderr || result.stdout}`)
 }
 
+function patchPiAiLateBoundFetch(file) {
+  let txt = read(file)
+  const marker = 'DSH Android compat: late-bound pi-ai fetch'
+  if (txt.includes(marker)) return 'already'
+
+  // OpenAI SDKs can capture global fetch when a client is constructed. If the
+  // proxy installs its fetch interceptor later in the Host lifecycle, that
+  // captured function can bypass the proxy. Resolve the active global fetch
+  // at request time without replacing globalThis.fetch or changing transports.
+  const definitions = [...txt.matchAll(/function\s+profileOptions\s*\(/g)]
+  if (definitions.length !== 1) {
+    throw new Error('pi-ai profileOptions definition missing or ambiguous (' + definitions.length + '): ' + file)
+  }
+  const start = definitions[0].index
+  const anchor = /\bmaxRetries\s*:\s*0\s*,/.exec(txt.slice(start))
+  if (!anchor) throw new Error('pi-ai profileOptions maxRetries anchor missing: ' + file)
+  const at = start + anchor.index
+  const blockEnd = txt.indexOf('\n}', at)
+  if (blockEnd < 0) throw new Error('pi-ai profileOptions closing anchor missing: ' + file)
+  const block = txt.slice(start, blockEnd)
+  if ((block.match(/\bmaxRetries\s*:\s*0\s*,/g) ?? []).length !== 1) {
+    throw new Error('pi-ai profileOptions maxRetries anchor ambiguous: ' + file)
+  }
+  txt = txt.slice(0, at)
+    + 'fetch: (...args) => globalThis.fetch(...args), // ' + marker + '\n    '
+    + txt.slice(at)
+  write(file, txt)
+  checkPatchedJavaScript(file)
+  return 'patched'
+}
+
+if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+  eachPackage('@deepseek-ai/dsh-llm-pi-ai', 'lib/index.js', patchPiAiLateBoundFetch, { mandatory: true })
+}
+
+
 // Modern Android sessions without a saved model policy can use any registered,
 // resolvable LLM route. Discovery and delegation must agree, including forks.
 // Explicit Session policies and the provider preflight remain authoritative.
