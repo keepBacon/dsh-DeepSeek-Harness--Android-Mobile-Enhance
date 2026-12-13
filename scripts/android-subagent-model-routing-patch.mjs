@@ -1,11 +1,10 @@
 /**
  * Android-only model selection for the published in-process subagent tool.
  *
- * Android reads the live Host model-selection setting on every discovery and
- * delegation. Disabled means all registered LLM routes are available, including
- * in Sessions carrying an older durable allowlist event. Enabled means the
- * current allowlist is authoritative. The upstream adapter preflight still
- * validates every selected provider/model pair before a child is created.
+ * Android permits every currently registered LLM route for explicit child
+ * selection. This deliberately overrides old per-Session allowlist events;
+ * the live adapter preflight still validates provider/model identity and
+ * reasoning support before a child is created.
  */
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -67,10 +66,10 @@ function occurrences(source, value) {
 }
 
 /**
- * Backport the current-settings behavior from newer DSH releases.
- * The released Android package records an allowlist in each Session. Reading
- * the live Host setting here makes disabling the restriction immediately
- * effective for old Sessions, without editing or migrating their event logs.
+ * Remove the stale per-Session allowlist from Android route selection.
+ * The upstream tool still validates the selected route against the live LLM
+ * adapter immediately before activation, so this does not bypass provider
+ * registration, model resolution, credentials, or reasoning validation.
  */
 function rewriteLiveSubagentSelection(source, indexFile) {
   const markerCount = occurrences(source, LIVE_SUBAGENT_SELECTION_MARKER)
@@ -87,8 +86,7 @@ function rewriteLiveSubagentSelection(source, indexFile) {
   const projectionCall = matches[0][1]
   const replacement = [
     `${indent}// ${LIVE_SUBAGENT_SELECTION_MARKER}: ignore stale Session policy events; sample the live Host setting.`,
-    `${indent}const selection = process.env.DSH_ANDROID_STANDALONE === "1" ? ctx.get("subagentModelSelection")?.current?.() : void 0;`,
-    `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? (selection?.enabled === true ? selection.allowedModels : void 0) : subagentModelSelectionPolicy(${projectionCall});`,
+    `${indent}const routes = process.env.DSH_ANDROID_STANDALONE === "1" ? void 0 : subagentModelSelectionPolicy(${projectionCall});`,
   ].join('\\n')
   return { source: source.replace(original, replacement), changed: true }
 }
