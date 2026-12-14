@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 const VERSION = '2.51.261211';
 const MARKER = '// dsh-mobile: billion-context Today bridge v1';
 const LEDGER_MARKER = '// dsh-mobile: billion-context Today ledger v1';
+const GATEWAY_MARKER = '// dsh-mobile: billion-context Today gateway errors v1';
 const BRIDGE_NAME = 'dsh-mobile-bili-today-bridge.mjs';
 const BRIDGE_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'bili-today-bridge.mjs');
 const SHA = text => createHash('sha256').update(text).digest('hex');
@@ -58,12 +59,30 @@ export function patchedLedgerSource(source) {
             + "        if ((provider === 'today' || provider === 'todayintl') && dshMobileShouldBridgeToday(options)) return open();");
 }
 
+export function patchedGatewaySource(source) {
+    const imported = `import { prepareBiliGatewayStream } from '../${BRIDGE_NAME}';`;
+    if (source.includes(GATEWAY_MARKER)) {
+        if (!source.includes(imported) || !source.includes('await prepareBiliGatewayStream(request,')) {
+            throw new Error('incomplete gateway error repair');
+        }
+        return source;
+    }
+    const anchor = '            const generate = await toGenerateOptions(body, signal, reasoningEffort, maxTokens, {\n'
+        + '                bridge: options.attachments,\n'
+        + '                limits: options.imageLimits,\n'
+        + '            });\n'
+        + '            const stream = options.llm.stream(markGatewayChannel(generate));';
+    return `${GATEWAY_MARKER}\n${imported}\n` + replaceOnce(source, anchor,
+        anchor.replace('const stream = options.llm.stream(markGatewayChannel(generate));',
+            'const stream = await prepareBiliGatewayStream(request, options.llm.stream(markGatewayChannel(generate)));'));
+}
+
 function syntaxCheck(path) {
     const linker = /\/linker64$/.test(process.execPath);
     const node = linker ? join(process.env.PREFIX || dirname(dirname(process.argv[0])), 'bin/node') : process.execPath;
     const args = linker ? [node, '--check', path] : ['--check', path];
     const result = spawnSync(process.execPath, args, {
-        encoding: 'utf8', timeout: 8_000, env: { ...process.env, NODE_OPTIONS: '' },
+        encoding: 'utf8', timeout: 6_000, env: { ...process.env, NODE_OPTIONS: '' },
     });
     if (result.error || result.status !== 0) {
         throw new Error('syntax check failed: ' + String(result.error?.message || result.stderr).slice(0, 400));
@@ -87,13 +106,18 @@ export function repairPackage(root, bridgeSource = readFileSync(BRIDGE_SOURCE, '
         throw new Error('refusing a symlinked lib directory');
     }
     for (const name of ['openai-compat.js', 'llm-error-compat.js', 'llm-register-compat.js',
-        'openai-gateway/channel.js', 'openai-gateway/runtime.js']) {
+        'openai-gateway/channel.js', 'openai-gateway/runtime.js', 'openai-gateway/server.js']) {
         if (!existsSync(join(lib, name))) throw new Error('missing bridge dependency: ' + name);
     }
     const file = join(root, 'lib/today-adapter.js');
     const ledgerFile = join(root, 'lib/llm-register-compat.js');
+    const gatewayFile = join(root, 'lib/openai-gateway/server.js');
+    if (lstatSync(dirname(gatewayFile)).isSymbolicLink() || !inside(root, realpathSync(dirname(gatewayFile)))) {
+        throw new Error('refusing a symlinked gateway directory');
+    }
     const bridge = join(root, 'lib', BRIDGE_NAME);
     if (lstatSync(file).isSymbolicLink() || lstatSync(ledgerFile).isSymbolicLink()
+        || lstatSync(gatewayFile).isSymbolicLink()
         || (existsSync(bridge) && lstatSync(bridge).isSymbolicLink())) {
         throw new Error('refusing a symlinked source file');
     }
@@ -101,9 +125,11 @@ export function repairPackage(root, bridgeSource = readFileSync(BRIDGE_SOURCE, '
     const next = patchedTodaySource(original);
     const ledgerOriginal = readFileSync(ledgerFile, 'utf8');
     const ledgerNext = patchedLedgerSource(ledgerOriginal);
+    const gatewayOriginal = readFileSync(gatewayFile, 'utf8');
+    const gatewayNext = patchedGatewaySource(gatewayOriginal);
     const beforeSha = SHA(original);
     const previousBridge = existsSync(bridge) ? readFileSync(bridge, 'utf8') : undefined;
-    if (next === original && ledgerNext === ledgerOriginal && previousBridge === bridgeSource) {
+    if (next === original && ledgerNext === ledgerOriginal && gatewayNext === gatewayOriginal && previousBridge === bridgeSource) {
         return { status: 'already', version: VERSION };
     }
     const mode = lstatSync(file).mode & 0o777;
@@ -114,8 +140,11 @@ export function repairPackage(root, bridgeSource = readFileSync(BRIDGE_SOURCE, '
         const sourceTemp = prepareFile(file, next, mode); temps.push(sourceTemp);
         const ledgerMode = lstatSync(ledgerFile).mode & 0o777;
         const ledgerTemp = prepareFile(ledgerFile, ledgerNext, ledgerMode); temps.push(ledgerTemp);
+        const gatewayMode = lstatSync(gatewayFile).mode & 0o777;
+        const gatewayTemp = prepareFile(gatewayFile, gatewayNext, gatewayMode); temps.push(gatewayTemp);
         if (SHA(readFileSync(file, 'utf8')) !== beforeSha
             || readFileSync(ledgerFile, 'utf8') !== ledgerOriginal
+            || readFileSync(gatewayFile, 'utf8') !== gatewayOriginal
             || (existsSync(bridge) ? readFileSync(bridge, 'utf8') : undefined) !== previousBridge) {
             throw new Error('plugin changed during repair; retry on next start');
         }
@@ -128,6 +157,11 @@ export function repairPackage(root, bridgeSource = readFileSync(BRIDGE_SOURCE, '
             const backup = `${ledgerFile}.dsh-before-bili-today-${SHA(ledgerOriginal).slice(0, 16)}.bak`;
             if (!existsSync(backup)) writeFileSync(backup, ledgerOriginal, { flag: 'wx', mode: ledgerMode });
             if (readFileSync(backup, 'utf8') !== ledgerOriginal) throw new Error('ledger backup verification failed');
+        }
+        if (gatewayOriginal !== gatewayNext) {
+            const backup = `${gatewayFile}.dsh-before-bili-today-${SHA(gatewayOriginal).slice(0, 16)}.bak`;
+            if (!existsSync(backup)) writeFileSync(backup, gatewayOriginal, { flag: 'wx', mode: gatewayMode });
+            if (readFileSync(backup, 'utf8') !== gatewayOriginal) throw new Error('gateway backup verification failed');
         }
         if (previousBridge !== undefined && previousBridge !== bridgeSource) {
             const backup = `${bridge}.${SHA(previousBridge).slice(0, 16)}.bak`;
@@ -143,6 +177,10 @@ export function repairPackage(root, bridgeSource = readFileSync(BRIDGE_SOURCE, '
             throw new Error('ledger changed before rename; retry on next start');
         }
         renameSync(ledgerTemp, ledgerFile);
+        if (readFileSync(gatewayFile, 'utf8') !== gatewayOriginal) {
+            throw new Error('gateway changed before rename; retry on next start');
+        }
+        renameSync(gatewayTemp, gatewayFile);
         return { status: 'patched', version: VERSION, beforeSha, afterSha: SHA(next) };
     } finally {
         for (const path of temps) { try { unlinkSync(path); } catch {} }

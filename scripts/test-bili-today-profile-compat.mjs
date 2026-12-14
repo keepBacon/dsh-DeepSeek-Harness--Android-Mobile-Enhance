@@ -49,6 +49,10 @@ const bridgeFixture = `export function shouldBridgeToday(options) { return optio
 export async function* streamTodayThroughBili(options, product) {
     yield { path: 'bridge', provider: product.id, messages: options.messages };
 }
+export async function prepareBiliGatewayStream(request, stream) {
+    request.prepared = true;
+    return stream;
+}
 `;
 const ledgerFixture = `export const ledgerRecords = [];
 const createTokenLedgerAccountContext = () => ({});
@@ -62,6 +66,23 @@ export function wrapAdapterWithTokenLedger(providers, adapter) {
         return recordThroughStream(open, { channel, provider, model, startedAt: Date.now() }, accountContext);
     };
     return { stream: options => accountingStream(options, () => adapter.stream(options)) };
+}
+`;
+const gatewayFixture = `const toGenerateOptions = async body => body;
+const markGatewayChannel = generate => ({ ...generate, gateway: true });
+export async function handleFixture(request, options) {
+    const body = request.body;
+    const signal = request.signal;
+    const reasoningEffort = undefined;
+    const maxTokens = undefined;
+    {
+            const generate = await toGenerateOptions(body, signal, reasoningEffort, maxTokens, {
+                bridge: options.attachments,
+                limits: options.imageLimits,
+            });
+            const stream = options.llm.stream(markGatewayChannel(generate));
+            return { stream, preparedBeforeHeaders: request.prepared === true };
+    }
 }
 `;
 
@@ -81,6 +102,7 @@ function createPackage(root, { source = sourceFixture, packageVersion = version,
     writeFileSync(join(root, 'package.json'), JSON.stringify({ name, version: packageVersion, type: 'module' }));
     writeFileSync(join(root, 'lib/today-adapter.js'), source, { mode: 0o640 });
     writeFileSync(join(root, 'lib/llm-register-compat.js'), ledgerFixture, { mode: 0o640 });
+    writeFileSync(join(root, 'lib/openai-gateway/server.js'), gatewayFixture, { mode: 0o640 });
     for (const name of dependencies) writeFileSync(join(root, 'lib', name), 'export {};\n');
     return root;
 }
@@ -131,6 +153,7 @@ try {
         const root = createPackage(packageFor(homeFor('behavior')));
         const file = join(root, 'lib/today-adapter.js');
         const ledgerFile = join(root, 'lib/llm-register-compat.js');
+        const gatewayFile = join(root, 'lib/openai-gateway/server.js');
         const bridge = join(root, 'lib', bridgeName);
         const oldBridge = 'export const obsoleteBridge = true;\n';
         writeFileSync(bridge, oldBridge);
@@ -140,13 +163,14 @@ try {
         assert.equal(first.status, 'patched');
         assert.equal(first.beforeSha, sha(sourceFixture));
         assert.equal(first.afterSha, sha(readFileSync(file)));
-        const backups = readdirSync(join(root, 'lib')).filter(name => name.endsWith('.bak'));
-        assert.equal(backups.length, 3);
-        const saved = backups.map(name => readFileSync(join(root, 'lib', name), 'utf8'));
+        const backups = Object.keys(snapshot(root)).filter(name => name.endsWith('.bak'));
+        assert.equal(backups.length, 4);
+        const saved = backups.map(name => readFileSync(join(root, name), 'utf8'));
         assert.ok(saved.includes(sourceFixture), 'original adapter must be recoverable');
         assert.ok(saved.includes(ledgerFixture), 'original token accounting must be recoverable');
+        assert.ok(saved.includes(gatewayFixture), 'original gateway handler must be recoverable');
         assert.ok(saved.includes(oldBridge), 'previous bridge must be recoverable');
-        for (const path of [file, ledgerFile, bridge]) assert.equal(statSync(path).mode & 0o777, 0o640);
+        for (const path of [file, ledgerFile, gatewayFile, bridge]) assert.equal(statSync(path).mode & 0o777, 0o640);
         const afterModule = await import(pathToFileURL(file).href + '?after');
         assert.equal(afterModule.classifyTodayError({ status: 413 }).kind, 'invalid_request');
         for (const status of [400, 404, 422, 429, 500, 503]) {
@@ -178,11 +202,21 @@ try {
         for await (const _chunk of unrelated.stream({ model: 'fixture-model', messages, bridge: true })) {}
         assert.deepEqual(ledger.ledgerRecords.map(item => item.provider), ['today', 'other-provider'],
             'native Today and unrelated providers must retain token accounting');
+        const gateway = await import(pathToFileURL(gatewayFile).href);
+        const request = { body: { model: 'fixture-model', messages } };
+        const gatewayStream = adapter.stream(request.body);
+        const handled = await gateway.handleFixture(request, { llm: { stream(generate) {
+            assert.equal(generate.gateway, true);
+            assert.equal(generate.messages, messages);
+            return gatewayStream;
+        } } });
+        assert.equal(handled.stream, gatewayStream, 'gateway preparation must preserve the selected model stream');
+        assert.equal(handled.preparedBeforeHeaders, true, 'gateway must await preparation before committing response headers');
         const beforeRepeat = snapshot(root);
-        const identities = [file, ledgerFile, bridge].map(fileIdentity);
+        const identities = [file, ledgerFile, gatewayFile, bridge].map(fileIdentity);
         assert.equal(repairPackage(root, bridgeFixture).status, 'already');
         assert.deepEqual(snapshot(root), beforeRepeat);
-        assert.deepEqual([file, ledgerFile, bridge].map(fileIdentity), identities, 'repeat must not replace identical modules');
+        assert.deepEqual([file, ledgerFile, gatewayFile, bridge].map(fileIdentity), identities, 'repeat must not replace identical modules');
     });
 
     await check('unsupported versions, wrong identity and changed source fail before any write', () => {
@@ -208,6 +242,10 @@ try {
         writeFileSync(join(ledgerDrift, 'lib/llm-register-compat.js'), ledgerFixture.replace(
             'accountContext = createTokenLedgerAccountContext()', 'accountContext = {}'));
         assertNoWrites(ledgerDrift, () => repairPackage(ledgerDrift, bridgeFixture), /anchor/);
+        const gatewayDrift = createPackage(packageFor(homeFor('gateway-anchor')));
+        writeFileSync(join(gatewayDrift, 'lib/openai-gateway/server.js'), gatewayFixture.replace(
+            'limits: options.imageLimits', 'limits: options.newImageLimits'));
+        assertNoWrites(gatewayDrift, () => repairPackage(gatewayDrift, bridgeFixture), /anchor/);
     });
 
     await check('syntax failures, missing dependency and damaged backup preserve live files', () => {
@@ -218,6 +256,9 @@ try {
         const badLedger = createPackage(packageFor(homeFor('bad-ledger')));
         writeFileSync(join(badLedger, 'lib/llm-register-compat.js'), ledgerFixture + '\n}');
         assertNoWrites(badLedger, () => repairPackage(badLedger, bridgeFixture), /syntax check failed/);
+        const badGateway = createPackage(packageFor(homeFor('bad-gateway')));
+        writeFileSync(join(badGateway, 'lib/openai-gateway/server.js'), gatewayFixture + '\n}');
+        assertNoWrites(badGateway, () => repairPackage(badGateway, bridgeFixture), /syntax check failed/);
         const missing = createPackage(packageFor(homeFor('missing-dependency')));
         unlinkSync(join(missing, 'lib/openai-gateway/runtime.js'));
         assertNoWrites(missing, () => repairPackage(missing, bridgeFixture), /missing bridge dependency/);
@@ -286,6 +327,20 @@ try {
         symlinkSync(join(outside, 'lib/llm-register-compat.js'), ledgerLink);
         assertNoWrites(ledgerRoot, () => repairPackage(ledgerRoot, bridgeFixture), /symlink/);
         assert.deepEqual(snapshot(outside), outsideBefore);
+
+        const gatewayRoot = createPackage(packageFor(homeFor('gateway-link')));
+        const gatewayLink = join(gatewayRoot, 'lib/openai-gateway/server.js');
+        unlinkSync(gatewayLink);
+        symlinkSync(join(outside, 'lib/openai-gateway/server.js'), gatewayLink);
+        assertNoWrites(gatewayRoot, () => repairPackage(gatewayRoot, bridgeFixture), /symlink/);
+        assert.deepEqual(snapshot(outside), outsideBefore);
+
+        const gatewayDirectoryRoot = createPackage(packageFor(homeFor('gateway-directory-link')));
+        const gatewayDirectory = join(gatewayDirectoryRoot, 'lib/openai-gateway');
+        renameSync(gatewayDirectory, join(gatewayDirectoryRoot, 'saved-gateway'));
+        symlinkSync(join(outside, 'lib/openai-gateway'), gatewayDirectory, 'dir');
+        assertNoWrites(gatewayDirectoryRoot, () => repairPackage(gatewayDirectoryRoot, bridgeFixture), /symlink/);
+        assert.deepEqual(snapshot(outside), outsideBefore);
     });
 
     if (process.env.DSH_BILI_TODAY_RELEASE_DIR) {
@@ -296,10 +351,13 @@ try {
             assert.equal(manifest.version, version);
             const original = readFileSync(join(release, 'lib/today-adapter.js'), 'utf8');
             const originalLedger = readFileSync(join(release, 'lib/llm-register-compat.js'), 'utf8');
+            const originalGateway = readFileSync(join(release, 'lib/openai-gateway/server.js'), 'utf8');
             assert.equal(sha(original), '2c68abe13e89c737bbe06613a3b97a6be2e86a13c11f640698ff5b102a92a4f6',
                 'expected the unmodified published 2.51.261211 adapter');
             assert.equal(sha(originalLedger), '27c9ea5ce0db1126b505fb0088fda0f4e0aa84a263007aeb2c51f06b64e0ee6e',
                 'expected the unmodified published 2.51.261211 token-accounting wrapper');
+            assert.equal(sha(originalGateway), '76eb012bf528aeeddf35a314c1a197c577819112bbfde832237c915950c3aa64',
+                'expected the unmodified published 2.51.261211 gateway handler');
             const home = homeFor('published');
             const root = packageFor(home);
             cpSync(release, root, { recursive: true, preserveTimestamps: true });
@@ -327,24 +385,26 @@ try {
             }
             const after = snapshot(root);
             for (const [name, content] of Object.entries(before)) {
-                if (!['lib/today-adapter.js', 'lib/llm-register-compat.js'].includes(name)) {
+                if (!['lib/today-adapter.js', 'lib/llm-register-compat.js', 'lib/openai-gateway/server.js'].includes(name)) {
                     assert.deepEqual(after[name], content, name + ' changed unexpectedly');
                 }
             }
             const additions = Object.keys(after).filter(name => !(name in before));
-            assert.equal(additions.length, 3);
+            assert.equal(additions.length, 4);
             assert.ok(additions.includes('lib/' + bridgeName));
             const backups = additions.filter(name => name.endsWith('.bak'));
-            assert.equal(backups.length, 2);
+            assert.equal(backups.length, 3);
             const saved = backups.map(name => readFileSync(join(root, name), 'utf8'));
             assert.ok(saved.includes(original));
             assert.ok(saved.includes(originalLedger));
+            assert.ok(saved.includes(originalGateway));
             assert.equal(readFileSync(join(root, 'lib', bridgeName), 'utf8'), embeddedBridge);
             assert.deepEqual(cli(home).packages.map(item => item.status), ['already']);
             assert.deepEqual(snapshot(root), after);
             assert.equal(readFileSync(join(release, 'lib/today-adapter.js'), 'utf8'), original,
                 'the supplied npm package must remain untouched');
             assert.equal(readFileSync(join(release, 'lib/llm-register-compat.js'), 'utf8'), originalLedger);
+            assert.equal(readFileSync(join(release, 'lib/openai-gateway/server.js'), 'utf8'), originalGateway);
         });
     } else {
         console.log('[SKIP] exact npm package check: set DSH_BILI_TODAY_RELEASE_DIR to the unpacked 2.51.261211 package');

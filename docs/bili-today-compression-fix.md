@@ -35,6 +35,14 @@ codes and HTTP status across SSE. HTTP 413 is classified as a non-retryable
 bad request. The outer bridge skips the Today token-ledger wrapper, leaving
 one actual upstream account entry from the gateway invocation.
 
+Internal bridge requests also ask the gateway to read the first stream item
+before committing HTTP 200. An immediate upstream rejection therefore remains
+an actual HTTP failure. For status 413 the machine-readable code is
+`request_too_large`, while the original error text is preserved. This allows
+Bili's existing size-rejection recovery to run. It does not claim knowledge of
+Today's token window or byte limit. Normal external gateway requests keep their
+existing streaming behavior.
+
 The gateway must already be enabled and bound to a loopback or wildcard
 address; the bridge connects only to loopback. It does not change the user's
 gateway preference or generate a replacement credential. An unavailable
@@ -73,6 +81,20 @@ simulated DSH event context and a loopback model fixture. It verifies real
 session creation, successful compression, folded outbound messages, restart
 recovery, concurrent-session isolation and cancellation. It uses the shipped
 bridge serializer and response parser and does not post synthetic runtime-info.
+
+`scripts/test-bili-413-rescue.mjs` takes the same two package paths, with an
+optional `--deep-overflow` flag to verify the recovery boundary. Its
+real-proxy size-rejection test used a synthetic 170,000-byte
+upstream limit: a 188,874-byte request was rejected, Bili issued two small
+summary requests and committed two folds, and its 165,763-byte retry succeeded.
+The original messages remained in the proxy's stored snapshot. Those numbers
+are test-fixture thresholds, not measurements of the real Today service.
+
+Recovery is bounded by Bili's existing one-shot preflight policy. A deliberately
+lower 100,000-byte fixture limit remained too small after that first fold;
+repeating the same host request did not bypass the policy or discard history.
+The repair preserves this limit rather than resetting compression bookkeeping
+or enabling a local truncation fallback.
 
 These checks do not use a real Today account or establish the service's
 maximum HTTP-body size. A phone installation and a real long-session request

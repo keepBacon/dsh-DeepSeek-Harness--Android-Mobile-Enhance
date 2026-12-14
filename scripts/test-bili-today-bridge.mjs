@@ -162,7 +162,67 @@ try {
         }
     });
 
-    const upstream = { mode: 'normal', posts: [], polls: 0, innerCalls: 0, fetchCalls: 0 };
+    await test('gateway pre-read is opt-in and preserves every successful chunk', async () => {
+        const first = { type: 'text-delta', index: 0, text: 'first' };
+        const second = { type: 'finish', reason: { kind: 'stop' } };
+        let pulls = 0;
+        const source = {
+            [Symbol.asyncIterator]() { return this; },
+            async next() { return pulls++ === 0 ? { done: false, value: first }
+                : pulls === 2 ? { done: false, value: second } : { done: true }; },
+        };
+        assert.equal(await bridge.prepareBiliGatewayStream({ headers: {} }, source), source);
+        assert.equal(pulls, 0);
+        const prepared = await bridge.prepareBiliGatewayStream({ headers: { 'x-dsh-bili-bridge': '1' } }, source);
+        assert.equal(pulls, 1);
+        const output = await collect(prepared);
+        assert.equal(output.length, 2);
+        assert.equal(output[0], first);
+        assert.equal(output[1], second);
+    });
+
+    await test('gateway pre-read preserves first failures and closes original iterators', async () => {
+        for (const kind of ['error', 'aborted']) {
+            const failure = { code: kind === 'aborted' ? 'ABORTED' : 'AUTH', message: 'Exact fixture failure', status: kind === 'aborted' ? 499 : 403 };
+            let closed = 0;
+            const source = {
+                [Symbol.asyncIterator]() { return this; },
+                async next() { return { done: false, value: { type: 'finish', reason: { kind, failure } } }; },
+                async return() { closed++; return { done: true }; },
+            };
+            await assert.rejects(bridge.prepareBiliGatewayStream({ headers: { 'x-dsh-bili-bridge': '1' } }, source), error => error === failure);
+            assert.equal(closed, 1);
+        }
+        const failure = { code: 'BAD_REQUEST', message: 'HTTP 413 {"error":"Payload too large"}', status: 413, requestId: 'fixture-request' };
+        let closed = 0;
+        await assert.rejects(bridge.prepareBiliGatewayStream({ headers: { 'x-dsh-bili-bridge': '1' } }, {
+            [Symbol.asyncIterator]() { return this; },
+            async next() { return { done: false, value: { type: 'finish', reason: { kind: 'error', failure } } }; },
+            async return() { closed++; throw new Error('secondary cleanup error'); },
+        }), error => {
+            assert.deepEqual(error, { ...failure, code: 'request_too_large' });
+            return true;
+        });
+        assert.equal(closed, 1);
+    });
+
+    await test('return before or after the first replayed item closes the original iterator once', async () => {
+        for (const consumeFirst of [false, true]) {
+            let closed = 0;
+            const source = {
+                [Symbol.asyncIterator]() { return this; },
+                async next() { return { done: false, value: { type: 'text-delta', text: 'fixture', index: 0 } }; },
+                async return() { closed++; return { done: true }; },
+            };
+            const prepared = await bridge.prepareBiliGatewayStream({ headers: { 'x-dsh-bili-bridge': '1' } }, source);
+            if (consumeFirst) await prepared.next();
+            await prepared.return();
+            await prepared.return();
+            assert.equal(closed, 1);
+        }
+    });
+
+    const upstream = { mode: 'normal', posts: [], polls: 0, innerCalls: 0, fetchCalls: 0, responses: [] };
     let pollStarted;
     let pollCancelled;
     const fakeSlots = [1, 2].map(n => ({ accountId: `fixture-account-${n}`, credential: { cookie_raw: `fixture-cookie-${n}`, realm: 'cn' } }));
@@ -223,12 +283,16 @@ try {
         assert.equal(parsed.port, String(port));
         assert.equal(parsed.pathname, '/v1/chat/completions');
         assert.equal(init.headers.authorization, 'Bearer fixture-key-only');
+        assert.equal(init.headers['x-dsh-bili-bridge'], '1');
         upstream.fetchCalls++;
-        return nativeFetch(url, init);
+        const response = await nativeFetch(url, init);
+        upstream.responses.push({ status: response.status,
+            ...(response.status === 413 ? { error: (await response.clone().json()).error } : {}) });
+        return response;
     };
     const reset = mode => {
         clearTodayRuntimeCaches(); ledger.resetTokenLedgerForTests();
-        Object.assign(upstream, { mode, posts: [], polls: 0, innerCalls: 0, fetchCalls: 0 });
+        Object.assign(upstream, { mode, posts: [], polls: 0, innerCalls: 0, fetchCalls: 0, responses: [] });
     };
 
     await test('authenticated real gateway delegates to original Today once without recursion', async () => {
@@ -279,6 +343,25 @@ try {
         assert.equal(upstream.posts.length, 1);
         assert.equal(upstream.innerCalls, 1);
         assert.equal(upstream.fetchCalls, 1);
+        assert.equal(upstream.responses[0].status, 413, 'Bili must observe a genuine HTTP rejection before SSE 200');
+        assert.equal(upstream.responses[0].error.code, 'request_too_large');
+        assert.match(upstream.responses[0].error.message, /Payload too large/);
+        return { upstreamRequests: 1, gatewayResponse: upstream.responses[0] };
+    });
+
+    await test('ordinary authenticated gateway requests retain their existing SSE error contract', async () => {
+        reset('413');
+        const response = await nativeFetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer fixture-key-only' },
+            body: JSON.stringify(bridge.todayBridgeBody(options, 'today')),
+        });
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('content-type'), /text\/event-stream/);
+        const body = await response.text();
+        assert.match(body, /"code":"BAD_REQUEST"/);
+        assert.match(body, /"status":413/);
+        assert.equal(upstream.posts.length, 1);
     });
 
     await test('cancellation crosses loopback and stops original Today polling', async () => {

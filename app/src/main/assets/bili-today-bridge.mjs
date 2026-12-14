@@ -37,6 +37,65 @@ export function todayBridgeBody(options, provider) {
     };
 }
 
+function gatewayFirstFailure(error) {
+    const failure = error?.failure ?? error;
+    if (failure?.status !== 413) return error;
+    // This is evidence of a rejected request body, not a claimed token window.
+    // Preserve the upstream text while exposing a machine-readable HTTP error.
+    return { ...failure, message: failure.message, code: 'request_too_large' };
+}
+
+/**
+ * Only authenticated internal bridge requests opt into reading the first item
+ * before the gateway commits HTTP 200. Ordinary gateway requests are unchanged.
+ * @returns {Promise<AsyncIterable<object>>}
+ */
+export async function prepareBiliGatewayStream(request, stream) {
+    if (request?.headers?.['x-dsh-bili-bridge'] !== '1') return stream;
+    const iterator = stream[Symbol.asyncIterator]();
+    let closed = false;
+    const close = async () => {
+        if (closed) return;
+        closed = true;
+        try { await iterator.return?.(); } catch { /* keep the original failure */ }
+    };
+    let first;
+    try {
+        first = await iterator.next();
+        const reason = first.done ? undefined : first.value?.type === 'finish'
+            ? first.value.reason : undefined;
+        if (reason?.kind === 'error' || reason?.kind === 'aborted') {
+            throw reason.failure;
+        }
+    } catch (error) {
+        await close();
+        throw gatewayFirstFailure(error);
+    }
+    let done = first.done;
+    const continuation = (async function* () {
+        try {
+            if (done) return first.value;
+            yield first.value;
+            for (;;) {
+                const next = await iterator.next();
+                if (next.done) { done = true; return next.value; }
+                yield next.value;
+            }
+        } finally {
+            if (!done) await close();
+        }
+    })();
+    // Pre-reading already opened the original iterator. A native generator's
+    // finally does not run if return() precedes its first next(), so close that
+    // narrow cancellation boundary explicitly, too.
+    const returnContinuation = continuation.return.bind(continuation);
+    continuation.return = async value => {
+        try { return await returnContinuation(value); }
+        finally { if (!done) await close(); }
+    };
+    return continuation;
+}
+
 function bridgeError(error, fallbackStatus) {
     const status = Number.isInteger(error?.status) ? error.status : fallbackStatus;
     const code = status === 413 ? 'BAD_REQUEST'
@@ -107,7 +166,8 @@ export async function* streamTodayThroughBili(options, product) {
     // routing, host IDs, purpose and conversation headers; no synthetic session.
     const response = await globalThis.fetch(`http://${host}:${address.port}/v1/chat/completions`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'text/event-stream', authorization: `Bearer ${key}` },
+        headers: { 'content-type': 'application/json', accept: 'text/event-stream',
+            authorization: `Bearer ${key}`, 'x-dsh-bili-bridge': '1' },
         body: JSON.stringify(todayBridgeBody(options, product.id)),
         signal: options.signal,
     });

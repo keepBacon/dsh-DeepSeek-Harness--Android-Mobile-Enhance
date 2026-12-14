@@ -79,6 +79,7 @@ on:
         default: true
 permissions:
   contents: write
+  actions: read
 jobs:
   signing-key-preflight:
     runs-on: ubuntu-latest
@@ -113,7 +114,20 @@ jobs:
           python3 scripts/test-ci-termux-abi.py
           python3 scripts/test-upgrade-android-addons.py
           python3 scripts/test-android-compiler-qemu-runtime.py
+      # This APK-only repair does not change the runtime assembler, source
+      # overlays or pinned DSH family from main 1b7ddfadd558b522e0a458836ddd8457b0c939fa.
+      # Reuse its complete verified runtime only on this exact repair branch.
+      - name: Reuse verified ARM64 runtime from successful main build 164
+        if: github.ref == 'refs/heads/fix/bili-today-compression-20261214'
+        uses: actions/download-artifact@v4
+        with:
+          name: dsh-android-arm64-runtime-164
+          run-id: 49072455856
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: .
       - name: Build Android ARM64 runtime on GitHub runner (no Termux)
+        if: github.ref != 'refs/heads/fix/bili-today-compression-20261214'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
