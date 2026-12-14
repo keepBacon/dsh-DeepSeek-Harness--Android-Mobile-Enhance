@@ -98,6 +98,15 @@ def verify(apk, snapshot, aapt, apksigner, version_code, family_lock, expected_d
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 archive_sha.update(block)
         marker = archive.read("assets/runtime-version.txt").decode("utf-8")
+        # These run against the installed profile after an in-place upgrade.
+        # A correct runtime archive alone cannot prove this repair was packaged.
+        assets = pathlib.Path(__file__).resolve().parent.parent / "app/src/main/assets"
+        for name in ("bili-today-android-compat.mjs", "bili-today-bridge.mjs"):
+            packaged = archive.read("assets/" + name)
+            if packaged != (assets / name).read_bytes():
+                raise ValueError("APK Today compatibility asset differs from source: " + name)
+            print("Verified Today compatibility asset:", name,
+                  hashlib.sha256(packaged).hexdigest(), flush=True)
     print("Verified embedded runtime SHA256:", archive_sha.hexdigest(), flush=True)
     if archive_sha.hexdigest() != expected_sha:
         raise ValueError("embedded APK runtime differs from verified ARM64 archive")

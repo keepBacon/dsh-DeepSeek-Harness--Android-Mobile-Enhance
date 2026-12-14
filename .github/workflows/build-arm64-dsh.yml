@@ -1,7 +1,8 @@
 name: Build DSH on GitHub (Android ARM64, no Termux)
 on:
   push:
-    branches: [main] # Upgrade branch builds require workflow_dispatch
+    # Feature branch builds publish Actions artifacts; only main publishes Releases.
+    branches: [main, fix/bili-today-compression-20261214]
     paths:
       - '.github/workflows/build-arm64-dsh.yml'
       - 'scripts/ci-assemble-github-runtime.py'
@@ -107,6 +108,7 @@ jobs:
           node-version: '24'
       - name: Verify packaged MCP ESM import closure
         run: |
+          node scripts/test-bili-today-profile-compat.mjs
           python3 scripts/validate-ci-mobile-esm-closure.py
           python3 scripts/test-ci-termux-abi.py
           python3 scripts/test-upgrade-android-addons.py
@@ -183,7 +185,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=45
+          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=46
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -204,7 +206,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 45 \
+            --version-code 46 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.2.2-rc.5
       - name: Create and verify direct APK / distribution ZIP
@@ -239,8 +241,8 @@ jobs:
   # ZIP is still retained independently as an Actions artifact.
   publish-direct-release:
     needs: assemble-legacy-signed
-    # Publish verified signed APKs on the branch that actually triggers
-    # automatic builds; manual dispatch can opt out of Release publishing.
+    # Automatic Release publication remains limited to main;
+    # manual dispatch can opt out of Release publishing.
     if: (github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 40

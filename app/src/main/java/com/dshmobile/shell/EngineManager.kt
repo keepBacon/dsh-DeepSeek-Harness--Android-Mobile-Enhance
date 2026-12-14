@@ -2038,6 +2038,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         applyAndroidCodexSubagentCompat().forEach { Log.i(TAG, "[codex subagent compat] $it") }
         applyAndroidWebFetchCompat().forEach { Log.i(TAG, "[web_fetch compat] $it") }
         applyAndroidModsearchCompat().forEach { Log.i(TAG, "[modsearch compat] $it") }
+        applyAndroidBiliTodayCompat("web").forEach { Log.i(TAG, "[bili Today compat] $it") }
       }
       val safeProfile = if (safeMode) prepareSafeModeProfile()
         else if (officialProbe) prepareOfficialOnlyDiagnosticProfile() else null
@@ -3411,6 +3412,37 @@ class EngineManager(private val context: Context, private val pickToken: String?
     } catch (t: Throwable) {
       Log.w(TAG, "Codex subagent compatibility deferred", t)
       listOf("subagent compat deferred")
+    }
+  }
+
+  /** Repair the installed profile's Today transport before loading its plugins. */
+  private fun applyAndroidBiliTodayCompat(profile: String = "web"): List<String> {
+    return try {
+      val directory = File(context.filesDir, "plugin-compat").apply { mkdirs() }
+      val assetName = "bili-today-android-compat.mjs"
+      for (name in listOf(assetName, "bili-today-bridge.mjs")) {
+        val target = File(directory, name)
+        val embedded = context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        if (!target.isFile || target.readText() != embedded) writeTextAtomic(target, embedded)
+      }
+      val helper = File(directory, assetName)
+      val log = File(context.filesDir, "bili-today-compat.log")
+      log.writeText("")
+      val process = startWithArgsToFile(
+        arrayOf(nodeBin.absolutePath, helper.absolutePath, "--repair-home", homeDir.absolutePath, "--profile", profile),
+        engineEnv(preloadBin),
+        log,
+      )
+      val finished = process.waitFor(30, TimeUnit.SECONDS)
+      if (!finished) process.destroyForcibly()
+      val output = runCatching { log.readText().takeLast(4096) }.getOrDefault("")
+      if (!finished || process.exitValue() != 0) {
+        Log.w(TAG, "billion-context / Today compatibility failed: $output")
+        listOf("billion-context / Today compatibility unavailable (bili-today-compat.log)")
+      } else output.lineSequence().filter { it.isNotBlank() }.take(6).toList()
+    } catch (t: Throwable) {
+      Log.w(TAG, "billion-context / Today compatibility deferred", t)
+      listOf("billion-context / Today compatibility deferred")
     }
   }
 
