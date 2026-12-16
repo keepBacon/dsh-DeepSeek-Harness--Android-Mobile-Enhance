@@ -55,7 +55,9 @@ object ShizukuSupport {
   }
 
   fun isAvailable(): Boolean = inspect(null).authorized
-  fun status(context: Context): String = inspect(context).message
+  /** The launch-time check is passive. The device lab alone owns the optional probe. */
+  fun status(context: Context): String =
+    inspect(context).message + "。当前仅检测状态，未应用额外保活策略"
 
   internal fun deviceProfile(context: Context): JSONObject {
     val metrics = context.resources.displayMetrics
