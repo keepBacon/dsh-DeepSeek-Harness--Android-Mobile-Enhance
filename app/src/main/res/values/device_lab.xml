@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <item type="id" name="device_lab_target" />
+  <string name="device_lab_accessibility_label">DSH · 设备自测</string>
+  <string name="device_lab_accessibility_description">仅用于 DSH 设备自测页面。点击检查或单次点击后，服务只定位本页指定的测试按钮，不保存界面文字。离开本页即停止自测。可随时关闭此服务。</string>
+</resources>

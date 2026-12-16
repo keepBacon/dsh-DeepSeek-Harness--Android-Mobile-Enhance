@@ -189,6 +189,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   fun mcpRuntimeSummary(): String = mcpConfigManager.runtimeSummary()
+  fun probeMcpServer(server: McpServerConfig): String = mcpConfigManager.probeServer(server)
   fun listMcpServers(): List<McpServerConfig> = mcpConfigManager.listServers()
   fun mcpToolboxEnabled(): Boolean = mcpConfigManager.toolboxEnabled()
   fun mcpConfigurationIssue(): String? = mcpConfigManager.configurationIssue()
@@ -465,6 +466,21 @@ class EngineManager(private val context: Context, private val pickToken: String?
     declaredTools("dsh-code-engine-workflow.mjs", "mobile_tools", false)
     declaredTools("dsh-lua-tools.mjs", "mobile_tools", false)
     declaredTools("dsh-lua-case.mjs", "mobile_tools", false)
+    // The lab schema helpers use tool(name, description, ...). No processes are
+    // launched to populate this offline inventory, even when safe mode is active.
+    val labPattern = Regex("""(?m)^\s*tool\('([a-z0-9_]+)',\s*'([^']*)'""")
+    for (module in listOf("dsh-apk-lab", "dsh-trace-lab", "dsh-mcp-lab",
+      "dsh-lab-core", "dsh-lab-project", "dsh-lab-browser")) {
+      val entry = File(usrDir, "libexec/dsh-mobile/$module.mjs")
+      if (!entry.isFile || entry.length() !in 1L..2_000_000L) continue
+      val source = runCatching { entry.readText() }.getOrNull() ?: continue
+      for (match in labPattern.findAll(source)) {
+        val name = match.groupValues[1]
+        val group = if (name.startsWith("apk_") || name == "dex_index") reverseTools else otherMobileTools
+        group.put(JSONObject().put("name", name).put("description", match.groupValues[2])
+          .put("provider", "mobile_tools").put("kind", "mcp-declared").put("configured", mcpConfigured))
+      }
+    }
     declaredTools("basic-toolbox-mcp.mjs", "basic_tools", true)
 
     // Reuse the native runtime inventory (wrappers + actual binaries). The
@@ -1460,6 +1476,12 @@ class EngineManager(private val context: Context, private val pickToken: String?
       File(rootUsr, "libexec/dsh-mobile/dsh-bounded-spawn.mjs") to "usr/libexec/dsh-mobile/dsh-bounded-spawn.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-dev-process.mjs") to "usr/libexec/dsh-mobile/dsh-dev-process.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-dev-tasks.mjs") to "usr/libexec/dsh-mobile/dsh-dev-tasks.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-apk-lab.mjs") to "usr/libexec/dsh-mobile/dsh-apk-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-trace-lab.mjs") to "usr/libexec/dsh-mobile/dsh-trace-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-mcp-lab.mjs") to "usr/libexec/dsh-mobile/dsh-mcp-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-lab-browser.mjs") to "usr/libexec/dsh-mobile/dsh-lab-browser.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-lab-project.mjs") to "usr/libexec/dsh-mobile/dsh-lab-project.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-lab-core.mjs") to "usr/libexec/dsh-mobile/dsh-lab-core.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-web-page-reader.mjs") to "usr/libexec/dsh-mobile/dsh-web-page-reader.mjs",
       File(rootUsr, "share/dsh-modsearch-recovery/node_modules/@liustack/modsearch/dist/main.js") to "usr/share/dsh-modsearch-recovery/node_modules/@liustack/modsearch/dist/main.js",
       File(rootUsr, "libexec/dsh-mobile/dsh-code-engine.mjs") to "usr/libexec/dsh-mobile/dsh-code-engine.mjs",
@@ -3874,6 +3896,12 @@ class EngineManager(private val context: Context, private val pickToken: String?
       File(usrDir, "libexec/dsh-mobile/dsh-dev-tasks.mjs") to "usr/libexec/dsh-mobile/dsh-dev-tasks.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-android-tool-spawn.mjs") to "usr/libexec/dsh-mobile/dsh-android-tool-spawn.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-toolchain-probe.mjs") to "usr/libexec/dsh-mobile/dsh-toolchain-probe.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-apk-lab.mjs") to "usr/libexec/dsh-mobile/dsh-apk-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-trace-lab.mjs") to "usr/libexec/dsh-mobile/dsh-trace-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-mcp-lab.mjs") to "usr/libexec/dsh-mobile/dsh-mcp-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-lab-browser.mjs") to "usr/libexec/dsh-mobile/dsh-lab-browser.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-lab-project.mjs") to "usr/libexec/dsh-mobile/dsh-lab-project.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-lab-core.mjs") to "usr/libexec/dsh-mobile/dsh-lab-core.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-web-page-reader.mjs") to "usr/libexec/dsh-mobile/dsh-web-page-reader.mjs",
       File(usrDir, "share/dsh-modsearch-recovery/node_modules/@liustack/modsearch/dist/main.js") to "usr/share/dsh-modsearch-recovery/node_modules/@liustack/modsearch/dist/main.js",
       File(usrDir, "libexec/dsh-mobile/dsh-code-engine.mjs") to "usr/libexec/dsh-mobile/dsh-code-engine.mjs",

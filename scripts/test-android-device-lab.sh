@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -d "$work" \
+  app/src/main/java/com/dshmobile/shell/DeviceLabPolicy.java scripts/DeviceLabPolicyRegressionTest.java
+java -cp "$work" com.dshmobile.shell.DeviceLabPolicyRegressionTest
+python3 - <<'PY'
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+app = Path("app/src/main")
+shell = app / "java/com/dshmobile/shell"
+android = "{http://schemas.android.com/apk/res/android}"
+manifest = ET.parse(app / "AndroidManifest.xml").find("application")
+
+def component(kind, name):
+    matches = [x for x in manifest.findall(kind) if x.get(android + "name") == name]
+    assert len(matches) == 1, name
+    return matches[0]
+
+assert component("activity", ".DeviceLabActivity").get(android + "exported") == "false"
+provider = component("provider", "rikka.shizuku.ShizukuProvider")
+assert provider.get(android + "authorities") == "${applicationId}.shizuku"
+assert provider.get(android + "exported") == "true"
+assert provider.get(android + "multiprocess") == "false"
+assert provider.get(android + "permission") == "android.permission.INTERACT_ACROSS_USERS_FULL"
+service = component("service", ".DeviceLabAccessibilityService")
+assert service.get(android + "permission") == "android.permission.BIND_ACCESSIBILITY_SERVICE"
+assert service.find("meta-data").get(android + "resource") == "@xml/device_lab_accessibility"
+config = ET.parse(app / "res/xml/device_lab_accessibility.xml").getroot()
+assert config.get(android + "packageNames") == "com.dshmobile.shell"
+assert config.get(android + "canPerformGestures") != "true"
+assert config.get(android + "canTakeScreenshot") != "true"
+assert config.get(android + "accessibilityFlags") == "flagReportViewIds"
+assert ET.parse(app / "res/values/device_lab.xml").find("item").get("name") == "device_lab_target"
+ui = (shell / "DeviceLabActivity.kt").read_text()
+for name in ("BinderDead", "BinderReceived", "RequestPermissionResult"):
+    assert "Shizuku.add" + name + "Listener" in ui
+    assert "Shizuku.remove" + name + "Listener" in ui
+assert ".daemon(false)" in ui and "Shizuku.unbindUserService(args, previous, true)" in ui
+assert "aidl = true" in Path("app/build.gradle.kts").read_text()
+aidl = (app / "aidl/com/dshmobile/shell/IDeviceLabProbe.aidl").read_text()
+assert "void destroy() = 16777114;" in aidl and "String sample() = 1;" in aidl
+code = (shell / "DeviceLabAccessibilityService.kt").read_text()
+assert code.count(".performAction(") == 1 and "node.performAction(AccessibilityNodeInfo.ACTION_CLICK)" in code
+assert "node.isPassword || node.isEditable" in code
+assert "root.windowId != window" in code
+assert all(term not in code for term in ["node.text", "event.text", "dispatchGesture", "performGlobalAction"])
+print("Device lab wiring and resource contracts passed")
+PY

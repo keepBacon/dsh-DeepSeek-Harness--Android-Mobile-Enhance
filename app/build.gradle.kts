@@ -7,6 +7,10 @@ android {
   namespace = "com.dshmobile.shell"
   compileSdk = 36
 
+  buildFeatures {
+    aidl = true
+  }
+
   defaultConfig {
     applicationId = "com.dshmobile.shell"
     minSdk = 26

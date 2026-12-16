@@ -8,6 +8,7 @@
  */
 import fs from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { rewriteSpecialists } from './android-subagent-specialists-patch.mjs'
 
 export const SUBAGENT_MODEL_ROUTING_MARKER = 'DSH_ANDROID_SUBAGENT_MODEL_ROUTING_V1'
 export const LIVE_SUBAGENT_SELECTION_MARKER = 'DSH_ANDROID_SUBAGENT_LIVE_MODEL_SELECTION_V1'
@@ -133,9 +134,10 @@ export function patchSubagentModelRouting(indexFile) {
     for (const rewrite of rewrites) output = output.replace(rewrite.before, rewrite.after)
   }
   const live = rewriteLiveSubagentSelection(output, indexFile)
-  output = live.source
+  const specialists = rewriteSpecialists(live.source, indexFile)
+  output = specialists.source
   assertSyntax(output, indexFile)
-  if (already && !live.changed) return 'already'
+  if (already && !live.changed && !specialists.changed) return 'already'
   fs.writeFileSync(indexFile, output)
   return 'patched'
 }

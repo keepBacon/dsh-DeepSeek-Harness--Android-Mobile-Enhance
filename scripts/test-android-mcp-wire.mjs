@@ -84,6 +84,23 @@ async function test(kind,dir){
     assert.equal(typeof invalid.structuredContent?.error,'string','error result must include a structured reason');
     assert.equal((await service.request('tools/list',{})).tools.length,names.length,'MCP must remain usable after tool failure');
     if(kind==='mobile'){
+      assert.ok(init.capabilities.resources && init.capabilities.prompts, 'resource and prompt support missing');
+      const catalog=await call('mcp_inventory',{server:'mobile_tools',limit:1});
+      assert.equal(catalog.total,names.length);
+      assert.equal(catalog.tools.length,1);
+      const res=await service.request('resources/list',{});
+      assert(res.resources.some(r=>r.uri==='dsh://mcp/summary'));
+      const templates=await service.request('resources/templates/list',{});
+      assert(templates.resourceTemplates.some(t=>t.uriTemplate==='dsh://mcp/tools/{server}/{name}'));
+      const uri='dsh://mcp/tools/basic_tools/sqlite_query';
+      const details=await service.request('resources/read',{uri});
+      assert.equal(JSON.parse(details.contents[0].text).name,'sqlite_query');
+      const prompts=await service.request('prompts/list',{});
+      assert(prompts.prompts.some(p=>p.name==='performance_review'));
+      const preview=await service.request('prompts/get',{name:'performance_review',arguments:{project:'DSH'}});
+      assert.equal(preview.messages[0].role,'user');
+      assert.match(preview.messages[0].content.text,/DSH/);
+      await assert.rejects(service.request('resources/read',{uri:'file:///should-fail'}));
       const pluginHealth=await call('modsearch_health',{runDoctor:false});
       assert.equal(pluginHealth.installed,false,'missing ModSearch should give actionable status without crashing MCP');
       assert.match(pluginHealth.action,/Install/);

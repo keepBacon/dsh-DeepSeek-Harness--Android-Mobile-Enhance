@@ -14,6 +14,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import vm from 'node:vm'
+import { testSpecialists } from './test-android-subagent-specialists.mjs'
+import { SPECIALISTS_MARKER } from './android-subagent-specialists-patch.mjs'
 import { patchSubagentModelRouting, SUBAGENT_MODEL_ROUTING_MARKER } from './android-subagent-model-routing-patch.mjs'
 
 const PINNED_PACKAGE = '@deepseek-ai/dsh-tool-subagent@0.2.2-rc.5'
@@ -175,9 +177,10 @@ async function harness(source, options = {}) {
     },
     subagents: {
       getProvider: name => name === backend.name ? liveBackend : undefined,
-      resolveMaxDepth: () => undefined,
+      resolveMaxDepth: () => options.maxDepth,
       async startActivation(spec) {
         starts.push(spec)
+        if (options.startActivation) return options.startActivation(spec)
         return { name: `child-${starts.length}` }
       },
     },
@@ -380,6 +383,7 @@ async function runBehaviorTests(source) {
     await noParentRoute.delegate({ provider: 'custom', model: CUSTOM })
     assert.equal(noParentRoute.starts[0].agentOptions.model, CUSTOM)
   })
+  await testSpecialists(test, options => harness(source, options))
   return cases
 }
 
@@ -388,7 +392,7 @@ try {
   const original = fs.readFileSync(input, 'utf8')
   const patchedFile = path.join(fixtureRoot, 'patched-index.mjs')
   fs.writeFileSync(patchedFile, original)
-  assert.equal(patchSubagentModelRouting(patchedFile), original.includes(SUBAGENT_MODEL_ROUTING_MARKER) ? 'already' : 'patched')
+  assert.equal(patchSubagentModelRouting(patchedFile), original.includes(SUBAGENT_MODEL_ROUTING_MARKER) && original.includes(SPECIALISTS_MARKER) ? 'already' : 'patched')
   const patched = fs.readFileSync(patchedFile, 'utf8')
   assert.equal(patchSubagentModelRouting(patchedFile), 'already')
   assert.equal(fs.readFileSync(patchedFile, 'utf8'), patched)
@@ -396,6 +400,7 @@ try {
     ['changed anchor', original.replace('const selectionEnabled = policy !== void 0;', 'const selectionEnabled = Boolean(policy);'), /anchor missing|partial patch/],
     ['duplicate anchors', `${original}\n${original}`, /anchor ambiguous|partial patch/],
     ['invalid syntax', `${original}\nconst = ;`, /syntax check failed/],
+    ['partial parallel patch', patched.replace('siblings.length > 2', 'siblings.length > 3'), /partial patch/],
     ['partial patch', patched.replace('policy?.routes.filter', 'policy.routes.filter'), /partial patch/],
   ]) {
     const brokenFile = path.join(fixtureRoot, `${name.replaceAll(' ', '-')}.mjs`)

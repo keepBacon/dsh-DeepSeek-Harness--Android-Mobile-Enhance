@@ -33,6 +33,8 @@ class McpConfigManager(
 ) {
   private val configFile = File(dataDir, "mobile/mcp-servers.json")
   private val tag = "McpConfigManager"
+  private val labDir = File(context.filesDir, "mcp/lab")
+  private val probeActive = java.util.concurrent.atomic.AtomicBoolean(false)
   private val patchFile = File(context.filesDir, "mcp/android-mcp.patch.yml")
   private val toolboxFile = File(usrDir, "libexec/dsh-mobile/toolbox-mcp.mjs")
   private val basicToolboxFile = File(usrDir, "libexec/dsh-mobile/basic-toolbox-mcp.mjs")
@@ -87,6 +89,8 @@ class McpConfigManager(
     require(current.none { it.serverName == server.serverName }) { "MCP 工具命名空间重复" }
     current += server
     writeServers(root, current)
+    // Replacing credentials invalidates even a server with unchanged metadata.
+    probeFile(server).delete()
   }
 
   @Synchronized fun setServerEnabled(id: String, enabled: Boolean) {
@@ -105,6 +109,7 @@ class McpConfigManager(
     val next = old.filterNot { it.id == id }
     require(next.size != old.size) { "找不到 MCP 服务器" }
     writeServers(root, next)
+    old.firstOrNull { it.id == id }?.let { probeFile(it).delete() }
   }
 
   fun secretEnvironment(): Map<String, String> {
@@ -130,6 +135,12 @@ class McpConfigManager(
 
   @Synchronized fun ensureRuntimePatch(safeMode: Boolean = false): File {
     val rows = mutableListOf<String>()
+    val inventory = JSONArray()
+    fun registerSnapshot(server: McpServerConfig, blocked: Boolean) {
+      inventory.put(JSONObject().put("name", server.serverName).put("id", probeId(server))
+        .put("revision", probeRevision(server)).put("transport", server.transport)
+        .put("enabled", server.enabled).put("blocked", blocked))
+    }
     // Read one consistent configuration generation for all MCP services.
     val root = readRootSafe()
     if (!safeMode) {
@@ -149,6 +160,7 @@ class McpConfigManager(
       }
       readServersForRuntime(root).filter { it.enabled }.forEach { server ->
         val issue = externalStdioLaunchIssue(server)
+        registerSnapshot(server, issue != null)
         if (issue == null) {
           rows += serverRow(server)
         } else {
@@ -167,6 +179,19 @@ class McpConfigManager(
           for (line in row.lines()) { append("    ").append(line).append('\n') }
         }
       }
+    }
+    // Failure to update an optional diagnostic snapshot cannot hold up boot.
+    runCatching {
+      // Disabled servers are shown in the catalog only. Never preflight
+      // them or inspect their credentials during registration.
+      if (!safeMode && (root.optJSONArray("servers")?.length() ?: 0) > inventory.length()) {
+        readServersForRuntime(root).filterNot { it.enabled }.forEach { registerSnapshot(it, false) }
+      }
+      writeFileAtomically(File(labDir, "servers.json"),
+        JSONObject().put("schema", 1).put("servers", inventory).toString())
+    }.onFailure {
+      File(labDir, "servers.json").delete()
+      Log.w(tag, "MCP diagnostic inventory unavailable")
     }
     writeFileAtomically(patchFile, text)
     return patchFile
@@ -241,6 +266,175 @@ class McpConfigManager(
     val diagnostic = (if (configurationIssue() == null) "" else " · MCP 配置异常（查看诊断）") +
       (if (skipped == 0) "" else " · 启动时跳过失效外部入口 $skipped 个（原配置保留）")
     return "内置 MCP " + builtIn + " · 外部 " + servers.count { it.enabled } + "/" + servers.size + binary + diagnostic
+  }
+
+  private fun probeId(server: McpServerConfig) =
+    UUID.fromString(server.id).toString().replace("-", "")
+
+  private fun probeFile(server: McpServerConfig) = File(labDir, probeId(server) + ".json")
+
+  private fun probeRevision(server: McpServerConfig): String =
+    java.security.MessageDigest.getInstance("SHA-256")
+      .digest(server.toString().toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+  /**
+   * An explicit action in native settings. The selected definition must still
+   * match the enabled server. Probe a separate short-lived connection, never
+   * the live Cordis session. Neither tools/call nor retries are permitted.
+   */
+  fun probeServer(server: McpServerConfig): String {
+    if (!probeActive.compareAndSet(false, true)) return "已有目录检测正在进行，请稍后重试。"
+    try {
+      if (ShellState.safeModeEnabled(context)) return "安全模式下暂停 MCP 检测。"
+      if (!server.enabled || server !in listServers()) return "服务已停用或发生变化，请重新打开管理页面。"
+      val unavailable = externalStdioLaunchIssue(server)
+      val result = if (unavailable != null) probeError("preflight") else runProbe(server)
+      return synchronized(this) {
+        if (server !in listServers() || ShellState.safeModeEnabled(context)) {
+          "配置已变化，检测结果已丢弃。"
+        } else {
+          saveProbe(server, result)
+        }
+      }
+    } catch (_: Exception) {
+      return "无法完成检测，请检查当前运行时与服务设置。"
+    } finally {
+      probeActive.set(false)
+    }
+  }
+
+  private fun probeError(reason: String) = JSONObject()
+    .put("ok", false).put("stage", "launch").put("reason", reason)
+
+  private fun runProbe(server: McpServerConfig): JSONObject {
+    val bridge = File(usrDir, "libexec/dsh-mobile/android-exec.sh")
+    val script = File(usrDir, "libexec/dsh-mobile/dsh-mcp-lab.mjs")
+    val node = File(usrDir, "bin/node")
+    if (!listOf(bridge, script, node).all { it.isFile }) return probeError("launch")
+    val runtime = mapOf(
+      "TERMUX__PREFIX" to usrDir.absolutePath,
+      "PREFIX" to usrDir.absolutePath,
+      "LD_LIBRARY_PATH" to File(usrDir, "lib").absolutePath,
+      "HOME" to homeDir.absolutePath,
+      "PATH" to (File(usrDir, "libexec/dsh/wrappers").absolutePath + ":" +
+        File(usrDir, "bin").absolutePath + ":/system/bin"),
+      "BASH_ENV" to File(usrDir, "libexec/dsh-mobile/android-bash-env.sh").absolutePath,
+      "TMPDIR" to File(homeDir, "tmp").absolutePath,
+      "GIT_CONFIG_SYSTEM" to File(usrDir, "etc/gitconfig").absolutePath,
+      "GIT_TERMINAL_PROMPT" to "0",
+      "SSL_CERT_FILE" to File(usrDir, "etc/tls/cert.pem").absolutePath,
+      "NODE_EXTRA_CA_CERTS" to File(usrDir, "etc/tls/cert.pem").absolutePath,
+    )
+    val spec = JSONObject().put("transport", server.transport)
+    // Use the same per-server keys as the Android Host. No other server's
+    // values, raw stderr, endpoint or command line are part of the report.
+    val sensitive = JSONArray()
+    if (server.transport == STDIO) {
+      val (command, args) = externalStdioLaunch(server)
+      val env = JSONObject().apply { runtime.forEach { (name, value) -> put(name, value) } }
+      for (key in server.envKeys) {
+        val value = SecureCredentialStore.mcpField(context, server.id, "env", key)
+          ?: return probeError("preflight")
+        env.put(key, value)
+        sensitive.put(value)
+      }
+      spec.put("command", command).put("args", JSONArray(args)).put("env", env)
+        .put("cwd", server.cwd.ifBlank { homeDir.absolutePath })
+    } else {
+      val headers = JSONObject()
+      for (key in server.headerKeys) {
+        val value = SecureCredentialStore.mcpField(context, server.id, "header", key)
+          ?: return probeError("preflight")
+        headers.put(key, value)
+        sensitive.put(value)
+      }
+      if (server.bearerAuth) {
+        val token = SecureCredentialStore.mcpBearerToken(context, server.id)
+          ?: return probeError("preflight")
+        headers.put("Authorization", "Bearer " + token)
+        sensitive.put(token)
+      }
+      spec.put("url", server.url).put("headers", headers)
+    }
+    val request = spec.put("sensitive", sensitive).toString().toByteArray(Charsets.UTF_8)
+    if (request.size > 128 * 1024) return probeError("response_limit")
+    val output = File.createTempFile("dsh-mcp-probe-", ".json", context.cacheDir)
+    try {
+      val builder = ProcessBuilder("/system/bin/sh", bridge.absolutePath, node.absolutePath,
+        script.absolutePath, "--dsh-mcp-probe")
+        .directory(homeDir).redirectOutput(output).redirectError(File("/dev/null"))
+      builder.environment().apply { clear(); putAll(runtime) }
+      val child = builder.start()
+      try {
+        // Keep a stalled child from blocking a potentially full stdin pipe.
+        kotlin.concurrent.thread(isDaemon = true, name = "mcp-probe-input") {
+          runCatching { child.outputStream.use { it.write(request) } }
+          request.fill(0)
+        }
+        if (!child.waitFor(12, java.util.concurrent.TimeUnit.SECONDS)) return probeError("timeout")
+        if (child.exitValue() != 0 || output.length() !in 1L..(96L * 1024)) return probeError("launch")
+        return JSONObject(output.readText())
+      } finally {
+        if (child.isAlive) child.destroyForcibly()
+      }
+    } catch (_: Exception) {
+      return probeError("launch")
+    } finally {
+      output.delete()
+    }
+  }
+
+  private fun saveProbe(server: McpServerConfig, report: JSONObject): String {
+    val file = probeFile(server)
+    val revision = probeRevision(server)
+    val old = runCatching {
+      if (file.length() in 1L..(192L * 1024)) JSONObject(file.readText()) else null
+    }.getOrNull()?.takeIf { it.optString("revision") == revision }
+    val oldCatalog = old?.optJSONObject("success")
+    val now = System.currentTimeMillis()
+    val names = report.remove("names") as? JSONArray
+    val complete = report.optBoolean("ok") && names != null
+    val entry = JSONObject().put("revision", revision).put("latest", report.put("at", now))
+    if (complete) entry.put("success", JSONObject().put("at", now).put("names", names))
+    else if (oldCatalog != null) entry.put("success", oldCatalog)
+    writeFileAtomically(file, entry.toString())
+    return buildString {
+      append("独立探测，不影响正在使用的 Host。\n")
+      if (complete && names != null) {
+        append("工具 ").append(names.length()).append(" 个 · ").append(report.optInt("pages")).append(" 页\n")
+        if (server.transport == STDIO) append("进程创建 ").append(report.optLong("launchMs")).append(" ms · ")
+        append("握手 ").append(report.optLong("handshakeMs")).append(" ms · 目录 ")
+          .append(report.optLong("discoveryMs")).append(" ms\n")
+        val features = report.optJSONArray("features") ?: JSONArray()
+        val labels = List(features.length()) { index ->
+          when (features.optString(index)) {
+            "tools" -> "工具"
+            "prompts" -> "提示模板"
+            "resources" -> "资源"
+            else -> "其他"
+          }
+        }
+        append("能力 ").append(labels.joinToString("、").ifEmpty { "未声明" }).append("\n")
+        for (i in 0 until minOf(20, names.length())) append("\n").append(names.getString(i))
+        if (names.length() > 20) append("\n其余工具可通过 mcp_inventory 分页查看。")
+      } else {
+        val reason = when (report.optString("reason")) {
+          "timeout" -> "超时，请检查服务是否就绪"
+          "preflight" -> "请检查启动路径和授权配置"
+          "launch" -> "请检查运行时及启动命令"
+          "auth" -> "服务拒绝访问，请检查授权"
+          "protocol" -> "协议版本或能力声明不兼容"
+          "http" -> "HTTP 响应异常"
+          "response_limit" -> "目录或响应超出检测上限"
+          "cursor_loop" -> "目录返回重复游标"
+          "invalid_response", "rpc" -> "服务返回错误或不完整的响应"
+          else -> "连接失败或服务已断开"
+        }
+        append("失败阶段 ").append(report.optString("stage")).append(" · ").append(reason)
+        if (oldCatalog != null) append("\n保留上次成功的目录，已标记过期。")
+      }
+    }
   }
 
   private fun newRoot(): JSONObject = JSONObject().put("schema", 1).put("toolboxEnabled", true).put("servers", JSONArray())
@@ -429,6 +623,7 @@ class McpConfigManager(
       toolboxFile.absolutePath
     )).toString()).append('\n')
     append("    env:\n")
+    append("      DSH_MCP_LAB: ").append(JSONObject.quote(labDir.absolutePath)).append('\n')
     append("      TERMUX__PREFIX: ").append(JSONObject.quote(usrDir.absolutePath)).append('\n')
     append("      PREFIX: ").append(JSONObject.quote(usrDir.absolutePath)).append('\n')
     append("      LD_LIBRARY_PATH: ").append(JSONObject.quote(File(usrDir, "lib").absolutePath)).append('\n')

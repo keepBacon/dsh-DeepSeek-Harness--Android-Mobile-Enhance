@@ -348,6 +348,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    AndroidLab.refresh(this, engineManager.homeDir)
     foreground = true
     if (serviceStartDeferred && !EngineService.userStopped) startEngineService()
     // Do not treat an error screen or maintenance operation as a new Start.
@@ -1061,6 +1062,17 @@ class MainActivity : ComponentActivity() {
         }.start()
       }
     })
+    AndroidLab.controls(this, engineManager.homeDir, wrap) {
+      val workspace = currentWorkspaceRoot()
+      if (workspace == null) {
+        showSimpleMessage("APK 分析工作台", "请先在 DSH 中打开一个工作区，将安装包、测量文件或日志放入该工作区。")
+      } else {
+        settingsDialog?.dismiss()
+        ApkWorkbench.show(this, workspace, { name, arguments ->
+          AndroidLab.run(this, engineManager, workspace, name, arguments)
+        }, ::draftAnalysis)
+      }
+    }
     wrap.addView(TextView(this).apply {
       text = engineManager.mcpRuntimeSummary()
       textSize = 12f
@@ -4659,6 +4671,44 @@ class MainActivity : ComponentActivity() {
       .show()
   }
 
+  /** Hand off only the reviewed draft to the trusted, empty DSH composer. Never submit. */
+  private fun draftAnalysis(text: String) {
+    val current = webView ?: error("会话页面未打开")
+    check(isEngineSource(current.url ?: "") && text.length <= 16000)
+    val draft = org.json.JSONObject.quote(text)
+    val origin = org.json.JSONObject.quote(EngineProbe.ENGINE_URL)
+    current.evaluateJavascript("""
+      (() => {
+        if (location.origin !== $origin) return false;
+        const box = Array.from(document.querySelectorAll('[data-composer-card] textarea, [data-composer-card] [contenteditable="true"]'))
+          .find(el => el.getClientRects().length && !el.disabled && !el.readOnly);
+        if (!box || (box.value || box.textContent || '').trim()) return false;
+        box.focus();
+        if (box instanceof HTMLTextAreaElement) {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(box,$draft);
+          box.dispatchEvent(new Event('input',{bubbles:true}));
+          return box.value.length > 0;
+        }
+        return document.execCommand('insertText',false,$draft);
+      })()
+    """.trimIndent()) { result ->
+      if (!isFinishing && !isDestroyed && result != "true") {
+        val preview = TextView(this).apply {
+          this.text = text
+          setTextIsSelectable(true)
+          setPadding(36, 16, 36, 16)
+        }
+        android.app.AlertDialog.Builder(this).setTitle("未覆盖现有草稿，请复制到对话")
+          .setView(android.widget.ScrollView(this).apply { addView(preview) })
+          .setNegativeButton("关闭", null)
+          .setPositiveButton("复制") { _, _ ->
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("DSH 分析摘要", text))
+          }.show()
+      }
+    }
+  }
+
   private fun showMcpManager() {
     val density = resources.displayMetrics.density
     val root = LinearLayout(this).apply {
@@ -4702,6 +4752,24 @@ class MainActivity : ComponentActivity() {
         setOnClickListener {
           dialog.dismiss()
           runProfileMutation("正在更新 MCP…") { engineManager.setMcpServerEnabled(server.id, !server.enabled) }
+        }
+      }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+      if (server.enabled) row.addView(Button(this).apply {
+        text = "检测目录"
+        setOnClickListener {
+          isEnabled = false
+          text = "检测中…"
+          Thread {
+            val message = runCatching { engineManager.probeMcpServer(server) }
+              .getOrDefault("检测失败，请检查组件与配置")
+            runOnUiThread {
+              isEnabled = true
+              text = "检测目录"
+              if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                showSimpleMessage(server.serverName + " · 目录检测", message)
+              }
+            }
+          }.start()
         }
       }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
       row.addView(Button(this).apply {

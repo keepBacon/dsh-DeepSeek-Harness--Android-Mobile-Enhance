@@ -18,6 +18,12 @@ import { probeToolchain, probePythonBuildChild } from './dsh-toolchain-probe.mjs
 import { boundedSpawn } from './dsh-bounded-spawn.mjs'
 import { devTaskTools, devTaskCall, isDevTaskTool } from './dsh-dev-tasks.mjs'
 import { devRun } from './dsh-dev-process.mjs'
+import { apkLabTools, apkLabCall } from './dsh-apk-lab.mjs'
+import { traceLabTools, traceLabCall } from './dsh-trace-lab.mjs'
+import { mcpLabTools, mcpLabCall, mcpLabRequest } from './dsh-mcp-lab.mjs'
+import { browserTools, browserCall } from './dsh-lab-browser.mjs'
+import { projectTools, projectCall } from './dsh-lab-project.mjs'
+import { coreTools, coreCall, boundedAnalysis, nativeRequest, readStatus } from './dsh-lab-core.mjs'
 import { readWebPage, readPageTool } from './dsh-web-page-reader.mjs'
 import { createRequire } from 'node:module'
 import { dirname, resolve, basename } from 'node:path'
@@ -38,7 +44,11 @@ const MAX_SEARCH_OUTPUT=2*1024*1024
 const MAX_HTTP_CAPTURE=4*1024*1024
 
 const fileSchema={type:'object',properties:{path:{type:'string',description:'Absolute path or path relative to the MCP working directory.'}},required:['path'],additionalProperties:false}
-const tools=[...codeTools,...codeV3Tools,...codeV4Tools,...codeAstTools,...codeWorkflowTools,...luaTools,...inspectorTools,...workspaceTools,...lspTools,...projectFileTools,...projectBuildTools,...devPlanTools,...devTaskTools,readPageTool,
+const analysisTools=[...apkLabTools,...traceLabTools]
+const routable=new Set(analysisTools.map(t=>t.name))
+const labTools=[...analysisTools,...coreTools,...mcpLabTools,...browserTools,...projectTools]
+const labNames=new Set(labTools.map(t=>t.name))
+const tools=[...labTools,...codeTools,...codeV3Tools,...codeV4Tools,...codeAstTools,...codeWorkflowTools,...luaTools,...inspectorTools,...workspaceTools,...lspTools,...projectFileTools,...projectBuildTools,...devPlanTools,...devTaskTools,readPageTool,
  {name:'android_shell_health',description:'Diagnose embedded DSH Node/Bash/PRoot and actual CLI wrappers (Bash, Python, curl, Git, rg). Reports per-command execution failures rather than only checking entrypoint existence. Wrapper may initialize private mountpoint directories; user HOME contents are not cleared.',inputSchema:{type:'object',properties:{probeExecutables:{type:'boolean',default:true}},additionalProperties:false}},
 // Read-only introspection of existing profile plugins and live MCP catalogue.
  {name:'plugin_list',description:'List installed DSH Web-profile plugin packages without changing activation or files.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
@@ -401,7 +411,32 @@ async function closeDebug(session){
  failDebugSession(session,new Error('debug session closed'))
 }
 
+// The packaged basic server has a different filename than the source module.
+// Load its schemas only on demand. Failure of a sibling cannot stop mobile_tools.
+let basicPromise
+async function basicDefinitions(){
+ if(!basicPromise){
+  const sibling=basename(fileURLToPath(import.meta.url))==='toolbox-mcp.mjs'?'basic-toolbox-mcp.mjs':'dsh-basic-toolbox-mcp.mjs'
+  basicPromise=import(pathToFileURL(resolve(HERE,sibling)).href).then(m=>m.basicTools).catch(()=>[])
+ }
+ return basicPromise
+}
+let compact=false,analysisBusy=false
+function labContext(basicTools=[]){
+ return {tools,basicTools,compact,routable,call,runProcess,checkedPath,apkInspect:path=>call('apk_inspect',{path})}
+}
 async function call(name,a={}){
+ if(routable.has(name)){
+  if(analysisBusy)throw Error('Another analysis is active. Retry when it completes.')
+  analysisBusy=true
+  try{
+   return await (apkLabTools.some(t=>t.name===name)?apkLabCall:traceLabCall)(name,a,labContext())
+  }finally{analysisBusy=false}
+ }
+ if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route'].includes(name)?await basicDefinitions():[]))
+ if(mcpLabTools.some(t=>t.name===name))return mcpLabCall(name,a,labContext(await basicDefinitions()))
+ if(projectTools.some(t=>t.name===name))return projectCall(name,a,labContext())
+ if(browserTools.some(t=>t.name===name))return browserCall(name,a)
  if(isDevPlanTool(name))return devPlanCall(name,a)
  if(isProjectFileTool(name))return projectFileCall(name,a)
  if(isProjectBuildTool(name))return projectBuildCall(name,a)
@@ -895,7 +930,8 @@ async function dispatchToolCall(params){
  const args=params?.arguments===undefined?{}:params.arguments
  if(!args||typeof args!=='object'||Array.isArray(args))return{content:[{type:'text',text:'MCP tool arguments must be a JSON object'}],isError:true,structuredContent:{error:'MCP tool arguments must be a JSON object'}}
  try{
-  const value=await call(name,args)
+  const raw=await call(name,args)
+  const value=labNames.has(name)&&name!=='artifact_page'?await boundedAnalysis(raw):raw
   const serialized=JSON.stringify(value,null,2)
   return{content:[{type:'text',text:serialized===undefined?'null':serialized}],structuredContent:value===undefined?null:value}
  }catch(error){
@@ -904,7 +940,7 @@ async function dispatchToolCall(params){
  }
 }
 
-async function sdk(){const server=requireFromDsh.resolve('@modelcontextprotocol/sdk/server/index.js'),stdio=requireFromDsh.resolve('@modelcontextprotocol/sdk/server/stdio.js'),types=requireFromDsh.resolve('@modelcontextprotocol/sdk/types.js');const [{Server},{StdioServerTransport},t]=await Promise.all([import(pathToFileURL(server).href),import(pathToFileURL(stdio).href),import(pathToFileURL(types).href)]);return{Server,StdioServerTransport,ListToolsRequestSchema:t.ListToolsRequestSchema,CallToolRequestSchema:t.CallToolRequestSchema}}
+async function sdk(){const server=requireFromDsh.resolve('@modelcontextprotocol/sdk/server/index.js'),stdio=requireFromDsh.resolve('@modelcontextprotocol/sdk/server/stdio.js'),types=requireFromDsh.resolve('@modelcontextprotocol/sdk/types.js');const [{Server},{StdioServerTransport},t]=await Promise.all([import(pathToFileURL(server).href),import(pathToFileURL(stdio).href),import(pathToFileURL(types).href)]);return{Server,StdioServerTransport,ListToolsRequestSchema:t.ListToolsRequestSchema,CallToolRequestSchema:t.CallToolRequestSchema,types:t}}
 async function selfTest(){
  await sdk()
  const names=new Set(tools.map(x=>x.name));for(const name of ['fs_read','fs_list','fs_search','fs_write','fs_patch','command_run','git_status','git_diff','git_log','http_request','android_logcat','apk_inspect','process_list','process_info','process_maps','process_threads','module_list','memory_regions','memory_read','memory_search','syscall_trace','frida_processes','frida_attach','frida_spawn','frida_script','frida_trace','debug_session_start','debug_attach','debug_breakpoint_set','debug_continue','debug_registers','debug_backtrace','debug_memory_read','debug_session_close','binary_functions','binary_xrefs','jni_map_java_native','no_root_capabilities','self_runtime_snapshot','runtime_snapshot','runtime_diff','process_fds','process_network','child_strace','adb_devices','adb_pair','adb_connect','adb_package_info','adb_process_info','adb_logcat','adb_jdwp_list','adb_pull_apk','reverse_capabilities','package_process_info','native_backtrace','frida_detach','symbol_resolve','address_rebase','il2cpp_detect','il2cpp_metadata_info','il2cpp_find_class','il2cpp_find_method'])if(!names.has(name))throw new Error('missing tool '+name)
@@ -951,7 +987,43 @@ async function selfTest(){
  }finally{await rm(root,{recursive:true,force:true})}
  process.stdout.write('[DSH] Mobile MCP toolbox self-test: OK ('+tools.length+' tools)\n')
 }
-async function main(){if(process.argv.includes('--self-test'))return selfTest();const{Server,StdioServerTransport,ListToolsRequestSchema,CallToolRequestSchema}=await sdk();const server=new Server({name:'dsh-mobile-toolbox',version:'3.2.0'},{capabilities:{tools:{}}});server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));server.setRequestHandler(CallToolRequestSchema,async req=>dispatchToolCall(req.params));await server.connect(new StdioServerTransport())}
+export async function registerMobileHandlers(server,t,useCompact=false){
+ compact=useCompact
+ const exposed=compact?tools.filter(item=>!routable.has(item.name)):tools
+ server.setRequestHandler(t.ListToolsRequestSchema,async()=>({tools:exposed}))
+ server.setRequestHandler(t.CallToolRequestSchema,async req=>{
+  if(compact&&routable.has(req.params?.name))return {isError:true,content:[{type:'text',text:'Use tool_route in compact mode.'}]}
+  return dispatchToolCall(req.params)
+ })
+ for(const [schema,method] of [
+  [t.ListResourcesRequestSchema,'resources/list'],[t.ReadResourceRequestSchema,'resources/read'],
+  [t.ListResourceTemplatesRequestSchema,'resources/templates/list'],
+  [t.ListPromptsRequestSchema,'prompts/list'],[t.GetPromptRequestSchema,'prompts/get'],
+ ])server.setRequestHandler(schema,async req=>mcpLabRequest(method,req.params,labContext(await basicDefinitions())))
+}
+async function main(){
+ if(process.argv.includes('--self-test'))return selfTest()
+ if(process.argv[2]==='--lab-request'){
+  try{
+   let raw=''
+   process.stdin.setEncoding('utf8')
+   for await(const chunk of process.stdin){
+    raw+=chunk
+    if(raw.length>65536)throw Error('request too large')
+   }
+   const data=await nativeRequest(JSON.parse(raw),labContext())
+   const result=JSON.stringify({data})
+   if(Buffer.byteLength(result)>2*1024*1024)throw Error('Narrow your query or reduce the page size.')
+   process.stdout.write(result)
+  }catch(e){process.stdout.write(JSON.stringify({error:String(e.message||e).slice(0,1500)}))}
+  return
+ }
+ const {Server,StdioServerTransport,types}=await sdk()
+ const server=new Server({name:'dsh-mobile-toolbox',version:'3.3.0'},{capabilities:{tools:{},resources:{},prompts:{}}})
+ const options=await readStatus('options.json').catch(()=>null)
+ await registerMobileHandlers(server,types,options?.compact===true)
+ await server.connect(new StdioServerTransport())
+}
 export {call as mobileToolCall, dispatchToolCall as mobileDispatchToolCall}
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))
   main().catch(e=>{process.stderr.write('[dsh-mobile-toolbox] '+(e?.stack||e?.message||String(e))+'\n');process.exitCode=1})

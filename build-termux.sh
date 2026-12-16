@@ -1572,6 +1572,14 @@ install_mobile_mcp_toolbox() {
   [ -f "$MOBILE_MCP_TOOLBOX" ] || { echo "[DSH] Missing mobile MCP toolbox source"; exit 8; }
   mkdir -p "$(dirname "$dest")"
   cp "$MOBILE_MCP_TOOLBOX" "$dest"
+  # Keep the same ESM dependency tree as the GitHub ARM64 overlay.
+  local dependency
+  for dependency in dsh-apk-lab dsh-trace-lab dsh-mcp-lab dsh-lab-core dsh-lab-browser dsh-lab-project \
+    dsh-dev-plan dsh-dev-process dsh-dev-tasks dsh-bounded-spawn dsh-toolchain-probe dsh-project-language \
+    dsh-inspector-tools dsh-project-index dsh-workspace-lsp dsh-workspace-files dsh-lsp-session dsh-project-build; do
+    cp "$ROOT/scripts/$dependency.mjs" "$(dirname "$dest")/$dependency.mjs"
+    "$stage/usr/bin/node" --check "$(dirname "$dest")/$dependency.mjs" >/dev/null
+  done
   cp "$ROOT/scripts/dsh-android-tool-spawn.mjs" "$(dirname "$dest")/dsh-android-tool-spawn.mjs"
   cp "$ROOT/scripts/dsh-web-page-reader.mjs" "$(dirname "$dest")/dsh-web-page-reader.mjs"
   "$stage/usr/bin/node" --check "$(dirname "$dest")/dsh-web-page-reader.mjs" >/dev/null
