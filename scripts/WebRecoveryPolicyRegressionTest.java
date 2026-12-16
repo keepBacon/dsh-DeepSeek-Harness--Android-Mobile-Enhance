@@ -28,7 +28,11 @@ public final class WebRecoveryPolicyRegressionTest {
     check(!page.allowRendererRetry(59_999), "crash shortly after page finish must be bounded");
     check(page.allowRendererRetry(60_000), "later reclaim may auto-recover");
     check(!page.allowRendererRetry(60_001), "no restart storm");
+    check(page.allowHostReconnect(10), "initial disconnect");
+    check(!page.allowHostReconnect(59_999), "page retries cannot bypass Host restart throttling");
+    check(page.allowHostReconnect(60_010), "cooldown expires");
     page.userRetry();
+    check(page.allowHostReconnect(60_011), "user can reconnect immediately");
     check(page.allowRendererRetry(60_002), "explicit retry");
     System.out.println("[DSH] Bounded renderer and login recovery, failed page completion OK");
   }

@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
   private var foreground = false
   private var pendingPage = false
   @Volatile private var serviceStartDeferred = false
-  private lateinit var guideView: LinearLayout
+  private lateinit var guideView: android.widget.ScrollView
   /** 目录选择桥鉴权 token（每次进程启动随机；引擎 env + JS 桥同源持有）。 */
   private val pickToken: String by lazy { ShellState.pickToken(this) }
   /** Per-Activity capability required by every privileged JavascriptInterface call. */
@@ -349,7 +349,7 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     foreground = true
-    if (serviceStartDeferred) startEngineService()
+    if (serviceStartDeferred && !EngineService.userStopped) startEngineService()
     // Do not treat an error screen or maintenance operation as a new Start.
     if (pendingPage) showWeb()
   }
@@ -486,6 +486,10 @@ class MainActivity : ComponentActivity() {
         mainFrameNavigationGeneration.incrementAndGet()
         releaseMainWebView(view)
         if (!wasShowing || isFinishing || isDestroyed) return true
+        if (EngineService.userStopped) {
+          showPageFailure("已按要求停止引擎。需要继续使用时，请手动重新连接。")
+          return true
+        }
         if (!pageRecovery.allowRendererRetry(android.os.SystemClock.elapsedRealtime())) {
           showPageFailure("页面进程反复退出。请检查系统 WebView 版本和可用内存，再手动重试。")
           return true
@@ -546,6 +550,11 @@ class MainActivity : ComponentActivity() {
                 if (alive) {
                   showSimpleMessage("DSH 页面加载失败",
                     "本机 Host 仍在运行。重新连接页面可能丢失未保存的输入。", retryGeneration = generation)
+                } else if (EngineService.userStopped) {
+                  showPageFailure("已按要求停止引擎。需要继续使用时，请手动重新连接。")
+                } else if (EngineManager.isMaintenanceMode() ||
+                    !pageRecovery.allowHostReconnect(android.os.SystemClock.elapsedRealtime())) {
+                  showPageFailure("引擎正在维护或多次断开，请稍后重新连接。")
                 } else {
                   showStartingState("正在重新连接 DSH…", "检测到 Host 已退出，正在恢复。")
                   startEngineFlow()
@@ -1284,9 +1293,17 @@ class MainActivity : ComponentActivity() {
 
   private fun loadHostPage(view: WebView, renewing: Boolean) {
     val generation = mainFrameNavigationGeneration.incrementAndGet()
-    Thread({
+    Thread(lookup@{
       // A busy session may have a large engine.log. Never scan it on the UI thread.
-      val startup = runCatching { engineManager.webStartupUrl() }.getOrDefault(EngineProbe.ENGINE_URL)
+      val startup = runCatching {
+        val first = engineManager.webStartupUrl()
+        if (renewing && first == EngineProbe.ENGINE_URL) {
+          // The HTTP socket can become available just before Node prints its URL.
+          Thread.sleep(250)
+          if (generation != mainFrameNavigationGeneration.get()) return@lookup
+          engineManager.webStartupUrl()
+        } else first
+      }.getOrDefault(EngineProbe.ENGINE_URL)
       runOnUiThread {
         if (isFinishing || isDestroyed || view !== webView ||
             generation != mainFrameNavigationGeneration.get()) return@runOnUiThread
@@ -6410,13 +6427,12 @@ class MainActivity : ComponentActivity() {
     )
   }
 
-  private fun buildGuideView(): LinearLayout {
+  private fun buildGuideView(): android.widget.ScrollView {
     val padding = (24 * resources.displayMetrics.density).toInt()
     val guide = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       setPadding(padding, padding, padding, padding)
       gravity = android.view.Gravity.CENTER
-      visibility = View.GONE
     }
     engineStatus = TextView(this).apply {
       text = "正在启动 DeepSeek Harness…"
@@ -6519,10 +6535,9 @@ class MainActivity : ComponentActivity() {
     recoveryControls += listOf(repairRuntime, retry, safeMode, noMcp, officialProbe, noCompat, resetConfig, rescue, copyDiagnostics)
     recoveryControls.forEach { it.visibility = View.GONE }
     guide.addView(engineStatus)
-    guide.addView(progressText)
     guide.addView(retryPage)
-    guide.addView(repairRuntime)
     guide.addView(retry)
+    guide.addView(repairRuntime)
     guide.addView(safeMode)
     guide.addView(noMcp)
     guide.addView(officialProbe)
@@ -6530,7 +6545,13 @@ class MainActivity : ComponentActivity() {
     guide.addView(resetConfig)
     guide.addView(rescue)
     guide.addView(copyDiagnostics)
-    return guide
+    guide.addView(progressText)
+    // A full diagnostic tail and recovery buttons must fit even in landscape.
+    return android.widget.ScrollView(this).apply {
+      isFillViewport = true
+      visibility = View.GONE
+      addView(guide)
+    }
   }
 
   /**
@@ -6768,20 +6789,27 @@ class MainActivity : ComponentActivity() {
     progressText.text = detail
     progressText.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
     webView?.visibility = View.GONE
+    guideView.scrollTo(0, 0)
     guideView.visibility = View.VISIBLE
   }
 
   /** Run the runtime snapshot update; status mirrored to a file for adb verification. */
   private fun runUpdate() {
+    intent?.action = null
+    if (profileMutationRunning.get() || !engineFlowRunning.compareAndSet(false, true)) {
+      showSimpleMessage("操作进行中", "请等待当前引擎操作完成后再更新。")
+      return
+    }
+    showStartingState("正在检查运行时更新…")
     val statusFile = java.io.File(filesDir, "update-status.txt")
     val manager = UpdateManager(this)
-    manager.checkAndApply { status ->
+    manager.checkAndApply(onFinished = {
       runOnUiThread {
-        engineStatus.text = status
-        progressText.visibility = View.VISIBLE
-        guideView.visibility = View.VISIBLE
-        webView?.visibility = View.GONE
+        engineFlowRunning.set(false)
+        if (!isFinishing && !isDestroyed) retryPage.visibility = View.VISIBLE
       }
+    }) { status ->
+      runOnUiThread { showStartingState(status) }
       try {
         statusFile.appendText(status + "\n")
       } catch (_: Exception) {

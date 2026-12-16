@@ -21,7 +21,7 @@ class UpdateManager(private val context: Context) {
 
   var manifestUrl: String = DEFAULT_MANIFEST_URL
 
-  fun checkAndApply(onStatus: (String) -> Unit) {
+  fun checkAndApply(onFinished: () -> Unit = {}, onStatus: (String) -> Unit) {
     Thread {
       val engine = EngineManager(context, ShellState.pickToken(context))
       var maintenance = false
@@ -133,12 +133,15 @@ class UpdateManager(private val context: Context) {
         onStatus("更新失败：${t.message ?: t.javaClass.simpleName}")
       } finally {
         if (maintenance) EngineManager.endMaintenance()
-        if (shouldRestart && engine.runtimeHealth().ok) {
-          try {
+        try {
+          if (shouldRestart && !EngineService.userStopped && engine.runtimeHealth().ok) {
             engine.startEngine()
             context.startForegroundService(Intent(context, EngineService::class.java))
-          } catch (_: Throwable) {
           }
+        } catch (_: Exception) {
+          onStatus("更新后未能恢复服务，请重新连接 DSH")
+        } finally {
+          onFinished()
         }
       }
     }.start()

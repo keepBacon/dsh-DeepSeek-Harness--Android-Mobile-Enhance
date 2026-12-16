@@ -119,6 +119,7 @@ class EngineService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
+      userStopped = true
       stopRequested.set(true)
       ignoredRestartId = null
       stopVerified = false
@@ -155,6 +156,7 @@ class EngineService : Service() {
               // fails. Removing this service would orphan that live process,
               // hide the stop failure and prevent the watchdog from recovering.
               stopFailureVisible = true
+              userStopped = false
               stopRequested.set(false)
               notificationManager.notify(NOTIFICATION_ID, buildNotification())
               armWatchdog()
@@ -176,6 +178,7 @@ class EngineService : Service() {
       }
       return START_STICKY
     }
+    userStopped = false
     stopRequested.set(false)
     if (stopVerified) {
       // Android may have queued a newer START while the successful stop
@@ -332,6 +335,10 @@ class EngineService : Service() {
   }
 
   companion object {
+    // The Activity can outlive this Service. Its automatic page recovery must
+    // not undo an explicit Stop, even after the foreground owner is gone.
+    @Volatile var userStopped = false
+      private set
     private const val NOTIFICATION_ID = 2
     const val ACTION_STOP = "com.dshmobile.shell.action.STOP_ENGINE"
     const val ACTION_RESTART = "com.dshmobile.shell.action.RESTART_ENGINE"
