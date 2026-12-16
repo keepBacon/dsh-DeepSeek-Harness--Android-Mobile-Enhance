@@ -603,7 +603,7 @@ object ApkWorkbench {
             error(data.optString("error", "当前设备缺少可用组件"))
           }
           // Format on the worker, never in a TextView or a main-thread callback.
-          val raw = if (data.has("source")) {
+          val raw = if (request.tool.id == "apk_source_view" && data.opt("source") is String) {
             val warning = if (data.optBoolean("unresolved") || data.optBoolean("truncated"))
               "部分内容未能还原或已截断\n" else ""
             warning + data.getString("source").lineSequence().mapIndexed { index, line ->
@@ -804,7 +804,14 @@ object ApkWorkbench {
       if (next > offset) actions.add(button("下一页") { analyze(request, next) })
       if (actions.isNotEmpty()) output.block(row(*actions.toTypedArray()))
       output.block(row(button("保存摘要") { exportSummary(request, offset, data, brief) },
-        button("交给 AI", true) { handoff(request, text) }))
+        button("交给 AI", true) {
+          // Large before/after payloads often overflow the preview before the first delta.
+          val draft = when (request.tool.id) {
+            "apk_source_view", "image_text" -> text
+            else -> brief + "\n\n原始数据节选\n" + text.take(1801)
+          }
+          handoff(request, draft)
+        }))
 
       if (request.tool.id == "dex_index" || request.tool.view == "bytecode") {
         val rows = page.optJSONArray("items") ?: JSONArray()

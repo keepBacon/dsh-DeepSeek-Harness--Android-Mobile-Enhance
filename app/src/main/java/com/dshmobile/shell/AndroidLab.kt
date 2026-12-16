@@ -19,6 +19,11 @@ object AndroidLab {
   private const val PREF = "analysis-options"
   private val busy = AtomicBoolean()
   private val sampling = AtomicBoolean()
+  // Only populated by an explicit tap on a completed reading. Consume once
+  // on the next DSH foreground refresh, never request a measurement over MCP.
+  private val nextPressure = java.util.concurrent.atomic.AtomicReference<String?>(null)
+  internal fun offerPressure(value: JSONObject) { nextPressure.set(value.toString()) }
+  internal fun clearPressure() { nextPressure.set(null) }
 
   private fun folder(home: File): File {
     val directory = File(home, ".dsh-android-lab")
@@ -48,7 +53,14 @@ object AndroidLab {
     val app = context.applicationContext
     Thread {
       try {
-        save(home, "device.json", ShizukuSupport.statusJson(app).put("sampledAtMs", System.currentTimeMillis()))
+        val snapshot = ShizukuSupport.statusJson(app)
+        val now = System.currentTimeMillis()
+        val reading = nextPressure.getAndSet(null)?.let { JSONObject(it) }
+        if (reading != null && snapshot.getJSONObject("shizuku").optBoolean("canProbe") &&
+            now - reading.optLong("sampledAtMs") in 0L..60000L) {
+          snapshot.put("sharedPressure", reading)
+        }
+        save(home, "device.json", snapshot.put("sampledAtMs", now))
       } catch (_: Exception) {
         // An old sample is explicitly marked as stale in the MCP response.
       } finally { sampling.set(false) }

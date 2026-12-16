@@ -59,9 +59,10 @@ async function bytes(fd,pos,len) {
  }
  return buf
 }
-async function digest(fd,size) {
+async function digest(fd,size,signal) {
  const hash=createHash('sha256'),buf=Buffer.allocUnsafe(MiB)
  for(let pos=0;pos<size;) {
+  signal?.throwIfAborted()
   const {bytesRead}=await fd.read(buf,0,Math.min(size-pos,MiB),pos)
   ensure(bytesRead,'APK changed while hashing')
   hash.update(buf.subarray(0,bytesRead))
@@ -95,6 +96,7 @@ async function directory(fd,size) {
  return {entries,at}
 }
 async function memberStart(apk,e) {
+ apk.signal?.throwIfAborted()
  const h=await bytes(apk.fd,e.offset,30),n=u16(h,26)
  ensure(u32(h,0)===0x04034b50&&u16(h,8)===e.method&&n<=1024&&!(u16(h,6)&1),'Invalid APK member header')
  const start=e.offset+30+n+u16(h,28)
@@ -112,11 +114,13 @@ async function member(apk,e,cap) {
  return data
 }
 async function withApk(ctx,input,fn) {
+ ctx.signal?.throwIfAborted()
  const f=await ctx.checkedPath(input),fd=await open(f.path,'r')
  try {
   const from=await fd.stat()
   ensure(from.isFile()&&from.size===f.size&&from.size<=1024*MiB,'APK changed or too large')
-  const data=await fn({...f,fd,...await directory(fd,f.size)})
+  const data=await fn({...f,fd,signal:ctx.signal,...await directory(fd,f.size)})
+  ctx.signal?.throwIfAborted()
   const to=await stat(f.path)
   ensure(from.ino===to.ino&&from.dev===to.dev&&from.size===to.size&&from.mtimeMs===to.mtimeMs,'APK changed during analysis')
   return data
@@ -236,6 +240,7 @@ async function dexOverview(apk,entries) {
   classes:0,methodReferences:0,partial:false}
  const dex=[]
  for(const e of entries) {
+  apk.signal?.throwIfAborted()
   summary.packed+=e.packed
   summary.size+=e.size
   if(dex.length>=256){summary.partial=true;continue}
@@ -277,7 +282,8 @@ function compareDex(x,y) {
   classes:partial?null:y.classes-x.classes,methodReferences:partial?null:y.methodReferences-x.methodReferences}
 }
 async function inspect(ctx,apk,includeDex=true) {
- const sha256=await digest(apk.fd,apk.size)
+ const sha256=await digest(apk.fd,apk.size,ctx.signal)
+ ctx.signal?.throwIfAborted()
  let manifest=null,manifestError,binaryManifestError
  try {
   const data=await member(apk,apk.entries.get('AndroidManifest.xml'),8*MiB)
@@ -287,6 +293,7 @@ async function inspect(ctx,apk,includeDex=true) {
    manifest=await inspectWithAapt(ctx,apk)
   }
  } catch(e) {manifestError=String(e.message).slice(0,256)}
+ ctx.signal?.throwIfAborted()
  const abiNames=new Set(),dexEntries=[]
  for(const e of apk.entries.values()) {
   if(nativeFile(e.name))abiNames.add(e.name.split('/')[1])
@@ -591,6 +598,7 @@ async function dexScan(apk,a,bytecode=false) {
  let total=0,read=0,inspected=0,partial=false
  const methods=a.view==='methods'
  for(const entry of entries) {
+  apk.signal?.throwIfAborted()
   if(reports.length>=64||read+entry.size>192*MiB||inspected>=500000) {
    partial=true
    reports.push({dex:entry.name,error:'Scan budget reached. Select a single dex by name.'})

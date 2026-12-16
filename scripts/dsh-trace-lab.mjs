@@ -48,6 +48,7 @@ function label(value,fallback='') {
  return String(value)
 }
 async function load(input,ctx,limit) {
+ ctx.signal?.throwIfAborted()
  const file=await ctx.checkedPath(input)
  const fd=await open(file.path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW)
  try {
@@ -56,10 +57,12 @@ async function load(input,ctx,limit) {
   const data=Buffer.allocUnsafe(st.size)
   let pos=0
   while(pos<data.length){
-   const {bytesRead}=await fd.read(data,pos,data.length-pos,pos)
+   ctx.signal?.throwIfAborted()
+   const {bytesRead}=await fd.read(data,pos,Math.min(MiB,data.length-pos),pos)
    if(!bytesRead)throw Error('input changed during analysis')
    pos+=bytesRead
   }
+  ctx.signal?.throwIfAborted()
   const after=await fd.stat()
   if(st.size!==after.size||st.mtimeMs!==after.mtimeMs)throw Error('input changed during analysis')
   return {data,source:{path:file.path,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')}}

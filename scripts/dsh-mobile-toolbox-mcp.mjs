@@ -424,7 +424,7 @@ async function basicDefinitions(){
 let compact=false
 const analyses=trackedAnalyses()
 function labContext(basicTools=[],signal){
- return {tools,basicTools,compact,routable,analyses,call:(name,args)=>call(name,args,signal),
+ return {tools,basicTools,compact,routable,analyses,signal,call:(name,args)=>call(name,args,signal),
   runProcess:(bin,argv,opts)=>runProcess(bin,argv,{...opts,signal}),checkedPath,
   apkInspect:path=>call('apk_inspect',{path},signal)}
 }
@@ -723,7 +723,20 @@ async function call(name,a={},signal){
    const level=a.level||'V',limit=int(a.maxLines,400,1,2000),scan=Math.min(8000,Math.max(limit*4,limit)),args=['-d','-v','epoch','-t',String(scan)];let pid=null;if(a.package!=null){const pkg=text(a.package,'package',512),p=await runProcess('/system/bin/pidof',[pkg],{timeoutMs:3000,maxOutputBytes:8192});pid=p.stdout.trim().split(/\s+/).filter(Boolean)[0]||null;if(!pid)return{package:pkg,pid:null,lines:[],message:'package is not running'};args.push('--pid='+pid)}if(a.tag!=null)args.push(text(a.tag,'tag',512)+':'+level,'*:S');else args.push('*:'+level);const r=await runProcess('/system/bin/logcat',args,{timeoutMs:8000,maxOutputBytes:MAX_COMMAND_OUTPUT});if(r.exitCode!==0)throw new Error('logcat failed: '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));let lines=r.stdout.split(/\r?\n/).filter(Boolean);if(a.sinceSeconds!=null){const cutoff=Date.now()/1000-int(a.sinceSeconds,1,1,86400);lines=lines.filter(line=>{const epoch=logcatEpoch(line);return epoch===null||epoch>=cutoff})}if(lines.length>limit)lines=lines.slice(lines.length-limit);return{package:a.package||null,pid,tag:a.tag||null,level,lines,truncated:r.truncated||lines.length>=limit}
   }
   case 'apk_inspect': {
-   const f=await checkedPath(a.path),badging=await runStrict('aapt2',['dump','badging',f.path],{timeoutMs:15000,maxOutputBytes:MAX_COMMAND_OUTPUT}),meta=parseBadging(badging);let manifestTree='';try{manifestTree=await runStrict('aapt2',['dump','xmltree',f.path,'--file','AndroidManifest.xml'],{timeoutMs:15000,maxOutputBytes:MAX_COMMAND_OUTPUT})}catch(error){manifestTree='[xmltree unavailable] '+error.message}let archive='';try{archive=await runStrict('unzip',['-Z1',f.path],{timeoutMs:10000,maxOutputBytes:MAX_COMMAND_OUTPUT})}catch{}const entries=archive.split(/\r?\n/).filter(Boolean),abis=[...new Set(entries.map(x=>x.match(/^lib\/([^/]+)\//)?.[1]).filter(Boolean))],signatureFiles=entries.filter(x=>/^META-INF\/.*\.(?:RSA|DSA|EC|SF)$/i.test(x)).slice(0,100);return{...f,...meta,abis,signatureFiles,archiveEntries:entries.length,manifestTree:trimLines(manifestTree,500),badging:trimLines(badging,500)}
+   signal?.throwIfAborted()
+   const f=await checkedPath(a.path)
+   const options={timeoutMs:15000,maxOutputBytes:MAX_COMMAND_OUTPUT,signal}
+   const badging=await runStrict('aapt2',['dump','badging',f.path],options)
+   const meta=parseBadging(badging)
+   signal?.throwIfAborted()
+   let manifestTree='',archive=''
+   try{
+    manifestTree=await runStrict('aapt2',['dump','xmltree',f.path,'--file','AndroidManifest.xml'],options)
+   }catch(error){manifestTree='[xmltree unavailable] '+error.message}
+   signal?.throwIfAborted()
+   try{archive=await runStrict('unzip',['-Z1',f.path],{...options,timeoutMs:10000})}catch{}
+   signal?.throwIfAborted()
+   const entries=archive.split(/\r?\n/).filter(Boolean),abis=[...new Set(entries.map(x=>x.match(/^lib\/([^/]+)\//)?.[1]).filter(Boolean))],signatureFiles=entries.filter(x=>/^META-INF\/.*\.(?:RSA|DSA|EC|SF)$/i.test(x)).slice(0,100);return{...f,...meta,abis,signatureFiles,archiveEntries:entries.length,manifestTree:trimLines(manifestTree,500),badging:trimLines(badging,500)}
   }
 
 

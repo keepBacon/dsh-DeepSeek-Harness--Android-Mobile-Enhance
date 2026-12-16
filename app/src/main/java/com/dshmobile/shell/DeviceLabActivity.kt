@@ -32,6 +32,8 @@ class DeviceLabActivity : Activity() {
   private lateinit var request: Button
   private lateinit var probe: Button
   private lateinit var probeOutput: TextView
+  private lateinit var sharePressure: Button
+  private var lastReading: JSONObject? = null
   private lateinit var serviceState: TextView
   private lateinit var testResult: TextView
   private lateinit var target: Button
@@ -42,7 +44,7 @@ class DeviceLabActivity : Activity() {
   private var connection: ServiceConnection? = null
   private val args by lazy {
     Shizuku.UserServiceArgs(ComponentName(this, DeviceLabProbe::class.java))
-      .daemon(false).processNameSuffix("dsh_lab").tag("device-lab").version(1)
+      .daemon(false).processNameSuffix("dsh_lab").tag("device-lab").version(2)
   }
   private val received = Shizuku.OnBinderReceivedListener { refresh() }
   private val died = Shizuku.OnBinderDeadListener {
@@ -85,10 +87,22 @@ class DeviceLabActivity : Activity() {
           .onFailure { probeOutput.text = "申请失败，请检查服务后重试" }
       }
     }
-    label("仅启动一次独立进程，检查运行环境、内核和 Perfetto 文件可用性。不会录制轨迹或运行命令。")
+    label("每次只读一次整机内存和资源等待情况，并检查内核和 Perfetto 文件。不会录制轨迹或运行命令。")
     probe = action("启动一次独立进程自测") { beginProbe() }
     action("停止独立进程自测") { cancelProbe("已手动停止") }
-    probeOutput = label("尚未自测")
+    probeOutput = label("尚未自测").apply { setTextIsSelectable(true) }
+    sharePressure = action("将本次压力读数提供给 MCP") {
+      val reading = lastReading
+      if (reading != null && visible() && ShizukuSupport.inspect(this).canProbe &&
+          System.currentTimeMillis() - reading.optLong("sampledAtMs") in 0L..60000L) {
+        AndroidLab.offerPressure(reading)
+        sharePressure.text = "已选择，返回 DSH 后可查询"
+      } else {
+        sharePressure.text = "读数已失效，请重新自测"
+      }
+      sharePressure.isEnabled = false
+    }.apply { isEnabled = false }
+    label("仅在点选后，下一次返回 DSH 的设备快照才会保存这组整机读数。MCP 客户端可在采样后 60 秒内通过 shizuku_status 读取。")
 
     label("无障碍自测", 21f)
     label(getString(R.string.device_lab_accessibility_description))
@@ -172,7 +186,18 @@ class DeviceLabActivity : Activity() {
 
   private fun test(click: Boolean) {
     refresh()
-    testResult.text = DeviceLabAccessibilityService.check(this, click)
+    val start = SystemClock.elapsedRealtime()
+    val result = DeviceLabAccessibilityService.check(this, click)
+    val elapsed = SystemClock.elapsedRealtime() - start
+    val visibleArea = Rect()
+    val area = if (canRunTest() && target.getGlobalVisibleRect(visibleArea)) {
+      val density = resources.displayMetrics.density
+      val width = (visibleArea.width() / density).toInt()
+      val height = (visibleArea.height() / density).toInt()
+      val clipped = visibleArea.width() < target.width || visibleArea.height() < target.height
+      "　可见区域 $width × $height dp" + if (clipped) "（部分被裁剪）" else ""
+    } else ""
+    testResult.text = "$result\n检查请求用时 $elapsed ms$area"
   }
 
   private fun refresh() {
@@ -188,6 +213,11 @@ class DeviceLabActivity : Activity() {
       if (info.optBoolean("powerSave")) append(" · 省电模式")
     }
     val state = ShizukuSupport.inspect(this)
+    if (!state.canProbe) {
+      lastReading = null
+      sharePressure.isEnabled = false
+      AndroidLab.clearPressure()
+    }
     if (!state.canProbe && session.pending()) {
       cancelProbe("授权或服务状态已变化，已停止")
       return
@@ -200,11 +230,33 @@ class DeviceLabActivity : Activity() {
     disable.isEnabled = enabled
   }
 
+  private fun pressureSummary(current: JSONObject, previous: JSONObject?): String = buildString {
+    fun mib(name: String) = if (current.has(name)) (current.getLong(name) / 1024).toString() else "—"
+    fun psi(key: String, seconds: Int): String {
+      val percent = current.optDouble(key + seconds)
+      return if (percent.isFinite()) "%.2f%%".format(java.util.Locale.ROOT, percent) else "—"
+    }
+    append("\n可用 / 总内存  ${mib("memAvailableKiB")} / ${mib("memTotalKiB")} MiB")
+    if (previous != null && previous.has("memAvailableKiB") && current.has("memAvailableKiB")) {
+      val diff = (current.getLong("memAvailableKiB") - previous.getLong("memAvailableKiB")) / 1024
+      append("（较上次 ${if (diff > 0) "+" else ""}$diff MiB）")
+    }
+    append("\n可用 / 总交换空间  ${mib("swapFreeKiB")} / ${mib("swapTotalKiB")} MiB")
+    append("\n整机资源等待占比（PSI some）\n近 10 / 60 / 300 秒，— 表示不可读")
+    for ((key, title) in listOf("cpuSome" to "CPU", "memorySome" to "内存", "ioSome" to "I/O")) {
+      append("\n$title  " + listOf(10, 60, 300).joinToString(" / ") { psi(key, it) })
+    }
+  }
+
   private fun beginProbe() {
     if (session.pending() || !visible() || !ShizukuSupport.inspect(this).canProbe) {
       refresh()
       return
     }
+    val previous = lastReading?.optJSONObject("pressure")
+    sharePressure.isEnabled = false
+    sharePressure.text = "将本次压力读数提供给 MCP"
+    AndroidLab.clearPressure()
     val id = session.begin()
     val start = SystemClock.elapsedRealtime()
     probeOutput.text = "连接独立进程中…"
@@ -223,13 +275,24 @@ class DeviceLabActivity : Activity() {
               val sample = JSONObject(raw)
               val elapsed = SystemClock.elapsedRealtime() - start
               val perfetto = if (sample.getBoolean("perfettoExecutable")) "存在可执行文件" else "不可用"
-              "独立进程往返 $elapsed ms · ${sample.getString("backend")}\n" +
+              val pressure = sample.optJSONObject("pressure") ?: JSONObject()
+              val reading = JSONObject().put("sampledAtMs", System.currentTimeMillis()).put("pressure", pressure)
+              val message = "独立进程往返 $elapsed ms · ${sample.getString("backend")}\n" +
                 "内核 ${sample.getString("kernel")} · ${sample.getInt("cpuCount")} 核\n" +
                 "内存页 ${sample.getLong("pageBytes")} B · Perfetto $perfetto"
-            }.getOrElse { "独立进程未返回有效结果" }
+              Pair(message + pressureSummary(pressure, previous), reading)
+            }.getOrNull()
             main.post {
               if (session.current(id)) {
-                cancelProbe(if (visible() && ShizukuSupport.isAvailable()) result else "已停止，结果已丢弃")
+                when {
+                  !visible() || !ShizukuSupport.inspect(this@DeviceLabActivity).canProbe -> cancelProbe("已停止，结果已丢弃")
+                  result == null -> cancelProbe("独立进程未返回有效结果")
+                  else -> {
+                    lastReading = result.second
+                    sharePressure.isEnabled = result.second.getJSONObject("pressure").length() > 0
+                    cancelProbe(result.first)
+                  }
+                }
               }
             }
           }

@@ -43,10 +43,14 @@ export function browserTarget(config,path){
  return {mode,endpoint,url:target.href,origin:base.origin}
 }
 let active=false
+let opening=null
+// Playwright may still be launching when the request is cancelled. Keep its
+// slot until the late result is closed, bounded by the adapter's deadline.
+const launchTimeout=12000
 export async function browserCall(name,a={},adapter=installed(),signal){
  if(signal?.aborted)throw Error('Browser operation cancelled')
  // Acquire before reading options, otherwise two simultaneous calls both pass.
- if(active)throw Error('browser busy, retry after the current task')
+ if(active||opening)throw Error('browser busy, retry after the current task')
  active=true
  try{return await execute(name,a,adapter,signal)}finally{active=false}
 }
@@ -76,10 +80,21 @@ async function execute(name,a,adapter,signal){
  async function run(){
   controller.signal.throwIfAborted()
   const started=Date.now()
-  browser=target.mode==='cloud'
-   ?await adapter.chromium.connect(target.endpoint,{timeout:12000})
-   :await adapter.chromium.launch({headless:true,chromiumSandbox:true,timeout:12000})
-  if(controller.signal.aborted){await closeQuietly(browser);throw Error('stopped')}
+  const slot={}
+  opening=slot
+  const release=()=>{if(opening===slot)opening=null}
+  const deadline=setTimeout(release,launchTimeout)
+  deadline.unref()
+  try{
+   const startedBrowser=target.mode==='cloud'
+    ?await adapter.chromium.connect(target.endpoint,{timeout:launchTimeout})
+    :await adapter.chromium.launch({headless:true,chromiumSandbox:true,timeout:launchTimeout})
+   if(controller.signal.aborted){await closeQuietly(startedBrowser);throw Error('stopped')}
+   browser=startedBrowser
+  }finally{
+   clearTimeout(deadline)
+   release()
+  }
   const launchMs=Date.now()-started
   phase='context'
   context=await browser.newContext({acceptDownloads:false,serviceWorkers:'block',permissions:[]})

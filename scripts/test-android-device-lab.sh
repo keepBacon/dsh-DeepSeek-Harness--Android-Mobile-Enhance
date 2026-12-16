@@ -4,7 +4,9 @@ cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 java -m jdk.compiler/com.sun.tools.javac.Main -encoding UTF-8 -d "$work" \
-  app/src/main/java/com/dshmobile/shell/DeviceLabPolicy.java scripts/DeviceLabPolicyRegressionTest.java
+  app/src/main/java/com/dshmobile/shell/DeviceLabPolicy.java scripts/DeviceLabPolicyRegressionTest.java \
+  app/src/main/java/com/dshmobile/shell/DevicePressure.java scripts/DevicePressureRegressionTest.java
+java -cp "$work" com.dshmobile.shell.DevicePressureRegressionTest
 java -cp "$work" com.dshmobile.shell.DeviceLabPolicyRegressionTest
 python3 - <<'PY'
 from pathlib import Path
@@ -43,6 +45,11 @@ assert ".daemon(false)" in ui and "Shizuku.unbindUserService(args, previous, tru
 assert "aidl = true" in Path("app/build.gradle.kts").read_text()
 aidl = (app / "aidl/com/dshmobile/shell/IDeviceLabProbe.aidl").read_text()
 assert "void destroy() = 16777114;" in aidl and "String sample() = 1;" in aidl
+probe = (shell / "DeviceLabProbe.kt").read_text()
+assert '.put("pressure", JSONObject(DevicePressure.sample()))' in probe
+pressure = (shell / "DevicePressure.java").read_text()
+assert pressure.count('read("/proc/') == 4
+assert all(term not in probe + pressure for term in ["ProcessBuilder", ".exec(", "Thread.sleep", "/proc/self"])
 code = (shell / "DeviceLabAccessibilityService.kt").read_text()
 assert code.count(".performAction(") == 1 and "node.performAction(AccessibilityNodeInfo.ACTION_CLICK)" in code
 assert "node.isPassword || node.isEditable" in code

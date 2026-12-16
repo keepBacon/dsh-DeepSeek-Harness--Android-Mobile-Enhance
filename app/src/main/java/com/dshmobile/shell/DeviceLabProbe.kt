@@ -17,6 +17,7 @@ class DeviceLabProbe : IDeviceLabProbe.Stub() {
     .put("uptimeMs", SystemClock.elapsedRealtime())
     .put("cpuCount", Runtime.getRuntime().availableProcessors())
     .put("perfettoExecutable", File("/system/bin/perfetto").canExecute())
+    .put("pressure", JSONObject(DevicePressure.sample()))
     .toString()
 
   // Shizuku's destroy transaction is served only in the isolated UserService process.

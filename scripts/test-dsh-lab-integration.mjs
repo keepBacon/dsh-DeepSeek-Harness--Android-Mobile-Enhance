@@ -115,6 +115,18 @@ try{
  await testFile('home/.dsh-android-lab/device.json',{sampledAtMs:0,shizuku:{online:true},device:{sdk:34}})
  assert.ok((await call('shizuku_status')).stale)
  assert.equal((await call('device_profile')).device.sdk,34)
+ const probeSnapshot=async (offset=0,canProbe=true)=>{
+  const now=Date.now()
+  await testFile('home/.dsh-android-lab/device.json',{sampledAtMs:now,shizuku:{online:true,canProbe},
+   sharedPressure:{sampledAtMs:now+offset,pressure:{cpuSome10:0,ioSome60:3.2,memAvailableKiB:4194304,extra:'omit',memorySome300:101,swapFreeKiB:-1}}})
+ }
+ await probeSnapshot()
+ assert.deepEqual((await call('shizuku_status')).sharedPressure.values,{cpuSome10:0,ioSome60:3.2,memAvailableKiB:4194304})
+ assert.ok(!(await call('device_profile')).sharedPressure)
+ for(const args of [[-60001],[5000],[0,false]]){
+  await probeSnapshot(...args)
+  assert.ok(!(await call('shizuku_status')).sharedPressure)
+ }
  const cfg={mode:'cloud',endpoint:'wss://example.org/pw',origin:'https://example.org'}
  assert.throws(()=>browserTarget(cfg,'//example.net'))
  assert.throws(()=>browserTarget({...cfg,endpoint:'ws://example.org'},'/test'))

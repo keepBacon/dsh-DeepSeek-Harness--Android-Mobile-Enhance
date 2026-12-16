@@ -132,7 +132,7 @@ export const coreTools=[
  tool('tool_route','Get a schema or invoke a read-only APK or measurement tool by name. Other tools must use their own MCP entry.',{name:str,arguments:{type:'object'}},['name']),
  tool('artifact_page','Read a page of large analysis output by opaque ID, or discard it. Pages expire after one hour.',{id:str,cursor:{type:'integer',minimum:0},discard:{type:'boolean'}},['id']),
  tool('startup_report','Summarize the last Android engine checkpoint and sanitized recent startup event counts, without logging personal data.'),
- tool('shizuku_status','Last Android foreground Shizuku authorization snapshot. Check sampledAtMs and stale before using. No permission prompts.'),
+ tool('shizuku_status','Last Android foreground Shizuku authorization snapshot and optional device pressure shared manually within 60 seconds. Check sampledAtMs and stale. No permission prompts.'),
  tool('device_profile','Last Android device and opt-in self-test accessibility state. Does not collect device identifiers.'),
 ]
 const synonyms=[
@@ -255,9 +255,21 @@ export async function coreCall(name,a,ctx) {
  }
  if(name!=='shizuku_status'&&name!=='device_profile')throw Error('unknown lab tool')
  const state=await readStatus('device.json')
- const age=Date.now()-state?.sampledAtMs
+ const now=Date.now(),age=now-state?.sampledAtMs
  const stale=!Number.isFinite(age)||age<0||age>60000
+ const shared=state?.sharedPressure
+ const values={}
+ if(name==='shizuku_status'&&!stale&&state?.shizuku?.canProbe===true&&
+    Number.isSafeInteger(shared?.sampledAtMs)&&shared.sampledAtMs<=state.sampledAtMs&&
+    now-shared.sampledAtMs<=60000){
+  for(const [key,value] of Object.entries(shared.pressure??{})){
+   if(!Number.isFinite(value)||value<0)continue
+   const memory=/^(?:memTotal|memAvailable|swapTotal|swapFree)KiB$/.test(key)
+   if(memory?Number.isSafeInteger(value):/^(?:cpu|io|memory)Some(?:10|60|300)$/.test(key)&&value<=100)values[key]=value
+  }
+ }
  return {available:!!state,stale,sampledAtMs:state?.sampledAtMs??null,
+  ...(Object.keys(values).length?{sharedPressure:{sampledAtMs:shared.sampledAtMs,values,scope:'Whole-device KiB and PSI some percent over 10, 60 or 300 seconds.'}}:{}),
   ...(name==='shizuku_status'?{shizuku:state?.shizuku??null}:{device:state?.device??null,accessibility:state?.accessibility??null}),
   ...(stale?{action:'Return to DSH foreground to refresh the snapshot.'}:{})}
 }

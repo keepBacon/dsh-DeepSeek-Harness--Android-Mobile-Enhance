@@ -150,6 +150,14 @@ try {
  await writeFile(other,updated)
  await writeFile(split,zip([common[0],['assets/split.bin','asset']]))
  assert.equal(new Set(apkLabTools.map(t=>t.name)).size,8)
+ const cancel=new AbortController()
+ let readCount=0
+ await assert.rejects(run('apk_case',{splits:[split,base]},{
+  signal:cancel.signal,
+  checkedPath(p){readCount++;return ctx.checkedPath(p)},
+  apkInspect(){cancel.abort();throw Error('cancelled while reading manifest')}
+ }),{name:'AbortError'})
+ assert.equal(readCount,1,'Stop before opening another split on cancellation')
  const sample=await run('apk_case',{splits:[split,base],limit:1})
  assert.equal(sample.sha256,sha(original))
  assert.equal(sample.files,8)

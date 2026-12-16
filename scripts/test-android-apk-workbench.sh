@@ -44,6 +44,9 @@ for (const line of forms) {
 }
 assert.deepEqual(covered, new Set(defs.keys()))
 assert.equal(forms.length, 22)
+assert.ok(ui.includes('request.tool.id == "apk_source_view" && data.opt("source") is String'))
+assert.ok(ui.includes('else -> brief +') && ui.includes('handoff(request, draft)'))
+assert.ok(ui.includes('"apk_source_view", "image_text" -> text'))
 assert.ok(ui.includes('SelfProfile.show(activity, workspace)'))
 for (const m of defs.get('metrics_plot').properties.metric.enum) assert.ok(ui.includes('"'+m+'"'), 'missing metric '+m)
 assert.equal((ui.match(/sendToChat\(/g)||[]).length, 1)
