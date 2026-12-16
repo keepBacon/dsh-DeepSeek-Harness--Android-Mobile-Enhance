@@ -89,6 +89,9 @@ jobs:
       - name: Verify real Host termination and process identity
         run: bash scripts/test-android-host-process.sh
 
+      - name: Exercise Android Host and WebView recovery policies
+        run: bash scripts/test-android-runtime-stability.sh
+
       - name: Reject release/runtime version and APK provenance drift
         run: python3 -m unittest discover -s scripts -p 'test_dsh_runtime_provenance.py'
 

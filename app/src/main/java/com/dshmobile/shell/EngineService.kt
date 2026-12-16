@@ -7,11 +7,13 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
-import android.util.Log
 
 /**
  * Foreground service owning the embedded Host lifecycle. The Activity may be
@@ -27,8 +29,14 @@ class EngineService : Service() {
   private val lifecycleGeneration = java.util.concurrent.atomic.AtomicLong(0L)
   private val restartInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
   private val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+  private val restartPolicy = HostRestartPolicy()
+  // Only accessed on the main thread. Even a discarded RESTART advances
+  // Android's service startId and invalidates the original stopSelf request.
+  private var ignoredRestartId: Int? = null
+  private var stopVerified = false
   private var failedAliveProbes = 0
-  private var degradedNotificationVisible = false
+  @Volatile private var degradedNotificationVisible = false
+  @Volatile private var crashLoopNotificationVisible = false
   // A failed explicit stop must remain visible even if the old Host still
   // answers HTTP. The probe-success path must not erase that diagnosis.
   @Volatile private var stopFailureVisible = false
@@ -39,8 +47,10 @@ class EngineService : Service() {
 
   private fun clearProbeFailures() {
     failedAliveProbes = 0
-    if (degradedNotificationVisible) {
+    val stable = restartPolicy.healthyProbe()
+    if (degradedNotificationVisible || (stable && crashLoopNotificationVisible)) {
       degradedNotificationVisible = false
+      if (stable) crashLoopNotificationVisible = false
       notificationManager.notify(NOTIFICATION_ID, buildNotification())
     }
   }
@@ -59,7 +69,8 @@ class EngineService : Service() {
   private fun restartOnUserRequest(generation: Long) {
     lifecycleExecutor.execute {
       try {
-        if (stopRequested.get() || lifecycleGeneration.get() != generation) return@execute
+        if (stopRequested.get() || lifecycleGeneration.get() != generation ||
+            EngineManager.isMaintenanceMode() || EngineManager.STARTING.get()) return@execute
         EngineManager.beginMaintenance()
         try {
           val stopped = try {
@@ -71,11 +82,13 @@ class EngineService : Service() {
           if (stopped && !stopRequested.get()) {
             // Stop and Start both invalidate queued restarts. Keep maintenance
             // active until the replacement Host has finished launching.
-            if (lifecycleGeneration.get() == generation) {
+            if (lifecycleGeneration.get() == generation && !EngineManager.STARTING.get()) {
               try {
-                if (engineManager.startEngine(runtimeAlreadyChecked = true)) {
+                // Explicit retry bypasses the delay, without resetting the
+                // backoff or claiming that a spawned process is HTTP-ready.
+                restartPolicy.beginAttempt(SystemClock.elapsedRealtime(), true)
+                if (engineManager.startEngine()) {
                   stopFailureVisible = false
-                  notificationManager.notify(NOTIFICATION_ID, buildNotification())
                 }
               } catch (t: Throwable) {
                 Log.e("DSH-Watchdog", "Explicit restart failed during boot", t)
@@ -107,6 +120,8 @@ class EngineService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
       stopRequested.set(true)
+      ignoredRestartId = null
+      stopVerified = false
       val generation = lifecycleGeneration.incrementAndGet()
       watchdog?.shutdownNow()
       watchdog = null
@@ -131,8 +146,10 @@ class EngineService : Service() {
           // An older stop cannot remove a newer START/RESTART owner.
           if (stopRequested.get() && lifecycleGeneration.get() == generation) {
             if (stopped) {
+              stopVerified = true
               stopForeground(STOP_FOREGROUND_REMOVE)
-              stopSelf(startId)
+              val newerId = ignoredRestartId
+              if (newerId != null) stopSelf(newerId) else stopSelf(startId)
             } else {
               // stopEngine() intentionally keeps handles when SIGTERM/SIGKILL
               // fails. Removing this service would orphan that live process,
@@ -149,7 +166,10 @@ class EngineService : Service() {
     }
     if (intent?.action == ACTION_RESTART) {
       // STOP wins if a restart notification is delivered during teardown.
-      if (stopRequested.get()) return START_NOT_STICKY
+      if (stopRequested.get()) {
+        if (stopVerified) stopSelf(startId) else ignoredRestartId = startId
+        return START_NOT_STICKY
+      }
       if (restartInFlight.compareAndSet(false, true)) {
         val generation = lifecycleGeneration.incrementAndGet()
         restartOnUserRequest(generation)
@@ -157,7 +177,13 @@ class EngineService : Service() {
       return START_STICKY
     }
     stopRequested.set(false)
-    if (stopFailureVisible) {
+    if (stopVerified) {
+      // Android may have queued a newer START while the successful stop
+      // removed our foreground notification, keeping this instance alive.
+      stopVerified = false
+      stopFailureVisible = false
+      startForeground(NOTIFICATION_ID, buildNotification())
+    } else if (stopFailureVisible) {
       stopFailureVisible = false
       notificationManager.notify(NOTIFICATION_ID, buildNotification())
     }
@@ -184,23 +210,29 @@ class EngineService : Service() {
   private fun ensureEngine(generation: Long) {
     // Probe, runtime validation, and cold startup all run off the main thread.
     // Newer lifecycle requests invalidate any queued older ensure task.
-    lifecycleExecutor.execute {
-      try {
-        if (stopRequested.get() || lifecycleGeneration.get() != generation ||
-            EngineManager.isMaintenanceMode()) return@execute
-        if (EngineProbe.check(350).optBoolean("running", false)) return@execute
-        if (stopRequested.get() || lifecycleGeneration.get() != generation ||
-            EngineManager.isMaintenanceMode()) return@execute
-        if (engineManager.isEngineProcessAlive()) return@execute
-        if (engineManager.engineReady && !stopRequested.get() &&
-            lifecycleGeneration.get() == generation && !EngineManager.isMaintenanceMode()) {
-          engineManager.startEngine(runtimeAlreadyChecked = true)
-        }
-      } catch (t: Throwable) {
-        Log.e("DSH-Watchdog", "Foreground Host ensure failed", t)
+    lifecycleExecutor.execute { startIfMissing(generation) }
+  }
+
+  /** Both service starts and watchdog retries share the same launch budget. */
+  private fun startIfMissing(generation: Long) {
+    try {
+      if (!canAutoStart(generation)) return
+      if (engineManager.isEngineProcessAlive()) return
+      if (EngineProbe.check(350).optBoolean("running", false)) return
+      if (stopRequested.get() || lifecycleGeneration.get() != generation) return
+      if (engineManager.engineReady && canAutoStart(generation) &&
+          !engineManager.isEngineProcessAlive() &&
+          restartPolicy.beginAttempt(SystemClock.elapsedRealtime(), false)) {
+        engineManager.startEngine(runtimeAlreadyChecked = true)
       }
+    } catch (t: Throwable) {
+      Log.e("DSH-Watchdog", "Automatic Host recovery failed", t)
     }
   }
+
+  private fun canAutoStart(generation: Long): Boolean =
+    !stopRequested.get() && lifecycleGeneration.get() == generation &&
+      !EngineManager.isMaintenanceMode() && !restartInFlight.get() && !EngineManager.STARTING.get()
 
   /**
    * Always arm the watchdog, even when MainActivity started the Host before
@@ -218,14 +250,16 @@ class EngineService : Service() {
             return@scheduleWithFixedDelay
           }
           val generation = lifecycleGeneration.get()
+          if (EngineManager.STARTING.get()) return@scheduleWithFixedDelay
           val probe = EngineProbe.check(650)
-          if (stopRequested.get() || generation != lifecycleGeneration.get()) return@scheduleWithFixedDelay
+          if (!canAutoStart(generation)) return@scheduleWithFixedDelay
           if (probe.optBoolean("running", false)) {
             clearProbeFailures()
             return@scheduleWithFixedDelay
           }
+          restartPolicy.failedProbe()
           if (!engineManager.engineReady) {
-            clearProbeFailures()
+            failedAliveProbes = 0
             return@scheduleWithFixedDelay
           }
           // A living Node process can be temporarily blocked by expensive
@@ -237,26 +271,34 @@ class EngineService : Service() {
             // Avoid logging the possibly sensitive HTTP error body every 5 s.
             return@scheduleWithFixedDelay
           }
-          clearProbeFailures()
-          if (!stopRequested.get() && generation == lifecycleGeneration.get() &&
-              !EngineManager.isMaintenanceMode() && !restartInFlight.get()) {
-            // Queue behind an in-flight lifecycle action; never start a Host
-            // directly on the independent watchdog executor.
+          if (!canAutoStart(generation)) return@scheduleWithFixedDelay
+          failedAliveProbes = 0
+          if (restartPolicy.repeatedExits() && !crashLoopNotificationVisible) {
+            crashLoopNotificationVisible = true
+            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+          }
+          // Reserve before dispatch so slow preflight cannot build up an
+          // unbounded queue. Revalidate on the worker after any earlier action.
+          if (!restartPolicy.reserveWatchdog(SystemClock.elapsedRealtime())) return@scheduleWithFixedDelay
+          try {
             lifecycleExecutor.execute {
-              if (!stopRequested.get() && generation == lifecycleGeneration.get() &&
-                  !EngineManager.isMaintenanceMode() && !restartInFlight.get() &&
-                  !engineManager.isEngineProcessAlive()) {
-                engineManager.startEngine(runtimeAlreadyChecked = true)
+              try {
+                startIfMissing(generation)
+              } finally {
+                restartPolicy.releaseWatchdog()
               }
             }
+          } catch (_: RejectedExecutionException) {
+            restartPolicy.releaseWatchdog()
           }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+          Log.w("DSH-Watchdog", "Host watchdog check failed", t)
         }
       }, 5, 5, TimeUnit.SECONDS)
     }
   }
 
-  private fun buildNotification(unresponsive: Boolean = false): android.app.Notification {
+  private fun buildNotification(unresponsive: Boolean = degradedNotificationVisible): android.app.Notification {
     val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= 26) {
       manager.createNotificationChannel(NotificationChannel("engine", "dsh 引擎", NotificationManager.IMPORTANCE_LOW))
@@ -278,11 +320,12 @@ class EngineService : Service() {
       .setContentTitle("DeepSeek Harness")
       .setContentText(when {
         stopFailureVisible -> "停止失败：旧 Host 仍在运行；请重试停止或强行停止应用（勿清除数据）"
+        crashLoopNotificationVisible -> "Host 多次退出，已延长重试间隔（最长 2 分钟），可手动重启"
         unresponsive -> "Host 长期无响应；可手动重启（保留数据）"
         else -> "本机 DSH 引擎运行中"
       })
       .setContentIntent(open)
-      .apply { if (unresponsive) addAction(0, "重启引擎", restart) }
+      .apply { if (unresponsive || crashLoopNotificationVisible) addAction(0, "重启引擎", restart) }
       .addAction(0, "停止", stop)
       .setOngoing(true)
       .build()

@@ -44,8 +44,14 @@ import android.util.Base64
 /** Shell activity: WebView over the local dsh engine + engine guide fallback. */
 class MainActivity : ComponentActivity() {
 
-  private lateinit var webView: WebView
-  private val webViewInspector by lazy { WebViewInspector(this, webView, ::isEngineSource) }
+  private var webView: WebView? = null
+  private var webViewInspector: WebViewInspector? = null
+  private lateinit var root: FrameLayout
+  private lateinit var retryPage: Button
+  private val pageRecovery = WebRecoveryPolicy()
+  private var foreground = false
+  private var pendingPage = false
+  @Volatile private var serviceStartDeferred = false
   private lateinit var guideView: LinearLayout
   /** 目录选择桥鉴权 token（每次进程启动随机；引擎 env + JS 桥同源持有）。 */
   private val pickToken: String by lazy { ShellState.pickToken(this) }
@@ -59,7 +65,6 @@ class MainActivity : ComponentActivity() {
   private val engineManager by lazy { EngineManager(this, pickToken) }
   private val skillManager by lazy { SkillManager(this, engineManager) }
   private val engineFlowRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-  private val authRecoveryRunning = java.util.concurrent.atomic.AtomicBoolean(false)
   // A recovery belongs to one main-frame navigation, not to the Activity forever.
   private val mainFrameNavigationGeneration = java.util.concurrent.atomic.AtomicLong(0L)
   private val pageLoadRecoveryGeneration = java.util.concurrent.atomic.AtomicLong(-1L)
@@ -95,7 +100,7 @@ class MainActivity : ComponentActivity() {
       if (uri != null) {
         val path = resolveWritableWorkspacePath(uri)
         if (path != null) ShellState.rememberWorkspacePath(this, path)
-        webView.evaluateJavascript(
+        webView?.evaluateJavascript(
           "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", " +
             (path?.let(::jsString) ?: "null") + ")", null,
         )
@@ -106,7 +111,7 @@ class MainActivity : ComponentActivity() {
       } else {
         // 用户取消：回传 null，让引擎侧 pick() 以取消结算（否则页面轮询
         // 会继续拿到同一请求反复唤起选择器——设备实证的 picker 堆叠）。
-        webView.evaluateJavascript(
+        webView?.evaluateJavascript(
           "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback) + ", null)", null,
         )
       }
@@ -301,7 +306,7 @@ class MainActivity : ComponentActivity() {
         } else if (pendingPickCallback != null) {
           val callback = pendingPickCallback
           pendingPickCallback = null
-          webView.evaluateJavascript(
+          webView?.evaluateJavascript(
             "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callback!!) + ", null)", null,
           )
           showSimpleMessage("存储权限未授权", "Android 8–10 需要存储权限或兼容工作区才能使用外部目录。")
@@ -315,14 +320,11 @@ class MainActivity : ComponentActivity() {
     // Activity might be recreated while the same process is running; ShellState
     // distinguishes that from a process death.
     ShellState.recoverInterruptedPrebootTrial(this)
-    val root = FrameLayout(this)
-    webView = WebView(this).apply { id = View.generateViewId() }
-    root.addView(webView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    // Keep a native recovery screen available even if the WebView provider fails.
+    root = FrameLayout(this)
     guideView = buildGuideView()
     root.addView(guideView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     setContentView(root)
-    configureWebView()
-    webViewInspector.start()
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         handleBackPressed()
@@ -346,39 +348,48 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    // Never probe localhost on the UI thread. If the recovery/startup surface
-    // is visible, let the background engine flow decide whether to reuse or
-    // restart the Host. The atomic guard makes repeated lifecycle callbacks safe.
-    if (::guideView.isInitialized && guideView.visibility == View.VISIBLE) startEngineFlow()
+    foreground = true
+    if (serviceStartDeferred) startEngineService()
+    // Do not treat an error screen or maintenance operation as a new Start.
+    if (pendingPage) showWeb()
+  }
+
+  override fun onPause() {
+    foreground = false
+    super.onPause()
   }
 
   override fun onDestroy() {
-    // Settle pending browser uploads before tearing down the WebView; the
-    // ActivityResult callback from this Activity may never arrive after a
-    // rotation, process reclaim, or explicit Activity destruction.
-    finishWorkspaceFileChooser(null)
+    mainFrameNavigationGeneration.incrementAndGet()
+    pendingPage = false
+    webView?.let { releaseMainWebView(it) }
+    super.onDestroy()
+  }
+
+  private fun releaseMainWebView(webView: WebView) {
+    this.webView = null
+    webViewInspector?.stop()
+    webViewInspector = null
+    // A renderer can disappear while the system file chooser is open.
+    runCatching { finishWorkspaceFileChooser(null) }
     pendingExternalChooserAccepts = null
     pendingExternalChooserMultiple = false
     pendingPickCallback = null
     workspaceChoicePending = false
-    webViewInspector.stop()
-    // The foreground EngineService owns the embedded Host lifetime. Activity
-    // recreation/backgrounding must not kill long-running agent tasks.
-    try {
-      webView.stopLoading()
-      webView.removeJavascriptInterface("androidBridge")
-      webView.destroy()
-    } catch (_: Throwable) {}
-    super.onDestroy()
+    legacyDirectoryPermissionPending = false
+    // Android forbids using a dead WebView. Remove it before destroy().
+    (webView.parent as? ViewGroup)?.removeView(webView)
+    runCatching { webView.destroy() }
   }
 
   override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
     super.onConfigurationChanged(newConfig)
-    pushSystemDark(webView)
+    webView?.let { pushSystemDark(it) }
   }
 
   private fun handleBackPressed() {
-    if (webView.visibility != View.VISIBLE) {
+    val webView = webView
+    if (webView == null || webView.visibility != View.VISIBLE) {
       fallbackBackNavigation()
       return
     }
@@ -409,7 +420,7 @@ class MainActivity : ComponentActivity() {
     """.trimIndent()
     try {
       webView.evaluateJavascript(script) { value ->
-        if (value != "true") fallbackBackNavigation()
+        if (this.webView === webView && value != "true") fallbackBackNavigation()
       }
     } catch (_: Throwable) {
       fallbackBackNavigation()
@@ -417,10 +428,11 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun fallbackBackNavigation() {
-    if (webView.canGoBack()) webView.goBack() else finishAfterTransition()
+    val webView = webView
+    if (webView != null && webView.canGoBack()) webView.goBack() else finishAfterTransition()
   }
 
-  private fun configureWebView() {
+  private fun configureWebView(webView: WebView, webViewInspector: WebViewInspector) {
     // WebView 远程调试（debug 构建）：真机/模拟器 CDP 自动化验证 UI 行为。
     // AGP 8 默认不生成 BuildConfig，用 debuggable 标志判断。
     val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -462,8 +474,30 @@ class MainActivity : ComponentActivity() {
     webView.webViewClient = object : WebViewClient() {
       override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
         super.onPageStarted(view, url, favicon)
-        // Invalidate any outstanding Host probe from the previously loading page.
+        if (view !== this@MainActivity.webView) return
+        // Invalidate outstanding probes and login URL lookups for the old page.
         mainFrameNavigationGeneration.incrementAndGet()
+        pageRecovery.navigationStarted()
+      }
+
+      override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+        if (view !== this@MainActivity.webView) return true
+        val wasShowing = guideView.visibility != View.VISIBLE
+        mainFrameNavigationGeneration.incrementAndGet()
+        releaseMainWebView(view)
+        if (!wasShowing || isFinishing || isDestroyed) return true
+        if (!pageRecovery.allowRendererRetry(android.os.SystemClock.elapsedRealtime())) {
+          showPageFailure("页面进程反复退出。请检查系统 WebView 版本和可用内存，再手动重试。")
+          return true
+        }
+        // Rebuild only the lost page. The foreground service still owns Node.
+        showStartingState("正在恢复 DSH 页面…")
+        pendingPage = true
+        val generation = mainFrameNavigationGeneration.get()
+        guideView.post {
+          if (pendingPage && foreground && mainFrameNavigationGeneration.get() == generation) showWeb()
+        }
+        return true
       }
 
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -490,7 +524,9 @@ class MainActivity : ComponentActivity() {
       // API 26+ reports errors for subresources too. A failed avatar, tool
       // image or chunk must not restart the Host or discard the current session.
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+        if (view !== this@MainActivity.webView || guideView.visibility == View.VISIBLE) return
         if (!request.isForMainFrame || !isEngineSource(request.url.toString())) return
+        pageRecovery.navigationFailed()
         val generation = mainFrameNavigationGeneration.get()
         // Distinct navigations may fail while an earlier Host probe is pending.
         // Only deduplicate errors from the SAME navigation.
@@ -505,11 +541,11 @@ class MainActivity : ComponentActivity() {
               try {
                 // A later navigation supersedes this error. In particular, an
                 // old failed load must not replace a newly loaded DSH page.
-                if (isFinishing || isDestroyed ||
+                if (isFinishing || isDestroyed || view !== this@MainActivity.webView ||
                     mainFrameNavigationGeneration.get() != generation) return@runOnUiThread
                 if (alive) {
                   showSimpleMessage("DSH 页面加载失败",
-                    "本机 Host 仍在运行，未自动刷新页面以避免清除未保存内容。请检查连接状态，必要时手动重试。")
+                    "本机 Host 仍在运行。重新连接页面可能丢失未保存的输入。", retryGeneration = generation)
                 } else {
                   showStartingState("正在重新连接 DSH…", "检测到 Host 已退出，正在恢复。")
                   startEngineFlow()
@@ -530,14 +566,17 @@ class MainActivity : ComponentActivity() {
         view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse,
       ) {
         super.onReceivedHttpError(view, request, errorResponse)
+        if (view !== this@MainActivity.webView || guideView.visibility == View.VISIBLE) return
         if (!request.isForMainFrame || !isEngineSource(request.url.toString())) return
+        pageRecovery.navigationFailed()
         when (errorResponse.statusCode) {
-          401, 403 -> recoverWebAuthentication()
+          401, 403 -> recoverWebAuthentication(view)
           in 500..599 -> {
             // HTTP 5xx is a live server response, not an exited engine.
             // Do not unconditionally reload the WebView and lose drafts.
+            val generation = mainFrameNavigationGeneration.get()
             showSimpleMessage("DSH 页面暂时不可用",
-              "Host 返回 HTTP ${errorResponse.statusCode}。未自动重启或刷新；请检查运行时日志后手动重试。")
+              "Host 返回 HTTP ${errorResponse.statusCode}。重新连接页面可能丢失未保存的输入。", retryGeneration = generation)
           }
         }
       }
@@ -546,9 +585,9 @@ class MainActivity : ComponentActivity() {
         super.onPageFinished(view, url)
         // Never inject the privileged shell shim/capability into a non-DSH
         // document, even if a future WebView redirect bypasses URL routing.
-        if (!isEngineSource(url)) return
+        if (view !== this@MainActivity.webView || guideView.visibility == View.VISIBLE ||
+            !isEngineSource(url) || !pageRecovery.finishNavigation()) return
         CookieManager.getInstance().flush()
-        authRecoveryRunning.set(false)
         pushSystemDark(view)
         installMobileUiBridge(view)
         installSessionUiRecoveryWatch(view)
@@ -644,6 +683,10 @@ class MainActivity : ComponentActivity() {
           .create()
         var externalRouted = false
         popup.webViewClient = object : WebViewClient() {
+          override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+            if (view === popup) dialog.dismiss()
+            return true
+          }
           private fun rejectOrOpenExternal(url: String): Boolean {
             if (url == "about:blank" || isEngineSource(url)) return false
             if (externalRouted) return true
@@ -665,7 +708,8 @@ class MainActivity : ComponentActivity() {
           }
         }
         dialog.setOnDismissListener {
-          try { popup.stopLoading(); popup.destroy() } catch (_: Throwable) {}
+          (popup.parent as? ViewGroup)?.removeView(popup)
+          runCatching { popup.destroy() }
         }
         transport.webView = popup
         resultMsg.sendToTarget()
@@ -765,6 +809,7 @@ class MainActivity : ComponentActivity() {
 
   /** Apply persisted WebView viewport/UA policy before the next navigation. */
   private fun applyInterfaceModeSettings() {
+    val webView = webView ?: return
     val native = ShellState.interfaceMode(this) == ShellState.UI_MODE_NATIVE
     webView.settings.apply {
       useWideViewPort = native
@@ -778,6 +823,7 @@ class MainActivity : ComponentActivity() {
    * The main DSH WebView keeps its strict no-file-access policy unchanged.
    */
   private fun showSpatialTestLab() {
+    lateinit var dialog: android.app.AlertDialog
     val lab = WebView(this).apply {
       settings.javaScriptEnabled = true
       // Local assets only. Do not allow this sandbox-less WebView to load
@@ -792,21 +838,25 @@ class MainActivity : ComponentActivity() {
       settings.domStorageEnabled = false
       settings.setSupportZoom(true)
       webViewClient = object : WebViewClient() {
+        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+          dialog.dismiss()
+          return true
+        }
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
           request.url.toString() != "file:///android_asset/labs/spatial-lab-v4.html"
       }
-      loadUrl("file:///android_asset/labs/spatial-lab-v4.html")
     }
-    val dialog = android.app.AlertDialog.Builder(this)
+    dialog = android.app.AlertDialog.Builder(this)
       .setTitle("DSH 3D 测试")
       .setView(lab)
       .setPositiveButton("关闭", null)
       .create()
     dialog.setOnDismissListener {
-      lab.stopLoading()
-      lab.destroy()
+      (lab.parent as? ViewGroup)?.removeView(lab)
+      runCatching { lab.destroy() }
     }
     dialog.show()
+    lab.loadUrl("file:///android_asset/labs/spatial-lab-v4.html")
     dialog.window?.setLayout(
       ViewGroup.LayoutParams.MATCH_PARENT,
       (resources.displayMetrics.heightPixels * 0.85f).toInt(),
@@ -1037,14 +1087,17 @@ class MainActivity : ComponentActivity() {
     wrap.addView(Button(this).apply {
       text = "重新同步会话侧边栏（不重启引擎）"
       setOnClickListener {
-        if (!::webView.isInitialized || !isEngineSource(webView.url ?: "")) {
+        val webView = webView
+        if (webView == null || !isEngineSource(webView.url ?: "")) {
           showSimpleMessage("会话侧边栏", "DSH 页面尚未打开，无法同步。")
         } else {
           android.app.AlertDialog.Builder(this@MainActivity)
             .setTitle("重新同步会话侧边栏")
             .setMessage("这会重新加载 WebView，可能中断当前正在运行的模型请求、工具流或 subagent 输出。请先等待任务结束。不会删除会话或工作区数据。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("重新加载") { _, _ -> webView.reload() }
+            .setPositiveButton("重新加载") { _, _ ->
+              if (this@MainActivity.webView === webView) webView.reload()
+            }
             .show()
         }
       }
@@ -1220,29 +1273,36 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  /** Re-authenticate a live Host instead of leaving WebView on its 401/403 error page. */
-  private fun recoverWebAuthentication() {
-    if (!authRecoveryRunning.compareAndSet(false, true)) return
-    Thread {
-      var target = engineManager.webStartupUrl()
-      var attempts = 0
-      while (!target.contains("?token=") && attempts < 20) {
-        Thread.sleep(100)
-        target = engineManager.webStartupUrl()
-        attempts++
-      }
+  /** Retry a rejected document once. A 401 error page can also fire onPageFinished. */
+  private fun recoverWebAuthentication(view: WebView) {
+    if (!pageRecovery.allowAuthRetry()) {
+      showPageFailure("本机 Host 未接受页面登录。已暂停自动登录，请手动重试。")
+      return
+    }
+    loadHostPage(view, renewing = true)
+  }
+
+  private fun loadHostPage(view: WebView, renewing: Boolean) {
+    val generation = mainFrameNavigationGeneration.incrementAndGet()
+    Thread({
+      // A busy session may have a large engine.log. Never scan it on the UI thread.
+      val startup = runCatching { engineManager.webStartupUrl() }.getOrDefault(EngineProbe.ENGINE_URL)
       runOnUiThread {
-        if (!target.contains("?token=")) {
-          authRecoveryRunning.set(false)
-          showStartingState("正在重新建立 DSH 会话…")
-          startEngineFlow()
-        } else {
-          CookieManager.getInstance().setAcceptCookie(true)
-          webView.stopLoading()
-          webView.loadUrl(target)
+        if (isFinishing || isDestroyed || view !== webView ||
+            generation != mainFrameNavigationGeneration.get()) return@runOnUiThread
+        val hasToken = startup.contains("?token=") && isEngineSource(startup)
+        if (renewing && !hasToken) {
+          showPageFailure("暂时无法取得本机 Host 的登录地址，请稍后重试。")
+          return@runOnUiThread
+        }
+        try {
+          view.stopLoading()
+          view.loadUrl(if (hasToken) startup else EngineProbe.ENGINE_URL)
+        } catch (e: RuntimeException) {
+          showPageFailure("无法加载本机页面，请重试。" + e.javaClass.simpleName)
         }
       }
-    }.start()
+    }, "dsh-web-startup-url").start()
   }
 
   /**
@@ -3867,7 +3927,7 @@ class MainActivity : ComponentActivity() {
 
   private fun handleSessionUiMismatch(hostCount: Int) {
     if (isFinishing || isDestroyed || hostCount <= 0) return
-    if (!isEngineSource(webView.url ?: "") || profileMutationRunning.get()) return
+    if (!isEngineSource(webView?.url ?: "") || profileMutationRunning.get()) return
     val now = android.os.SystemClock.elapsedRealtime()
     // Bounded across a single Activity, including repeated WebView reloads.
     // Preserve user edits: no recovery when the composer holds a draft.
@@ -4457,7 +4517,7 @@ class MainActivity : ComponentActivity() {
       put("files", org.json.JSONArray(files))
     }.toString()
     try {
-      webView.evaluateJavascript(
+      webView?.evaluateJavascript(
         "window.dispatchEvent(new CustomEvent('dsh-android-files-imported',{detail:$detail}));" +
           "window.dispatchEvent(new Event('focus'));",
         null,
@@ -4471,7 +4531,7 @@ class MainActivity : ComponentActivity() {
       org.json.JSONObject().put("ok", false).put("error", resultJson).toString()
     }
     try {
-      webView.evaluateJavascript(
+      webView?.evaluateJavascript(
         "window.dispatchEvent(new CustomEvent('dsh-android-skills-changed',{detail:$detail}));",
         null,
       )
@@ -4843,7 +4903,7 @@ class MainActivity : ComponentActivity() {
 
   /** Opens upstream DSH 0.2.2 plugin management and configuration. */
   private fun openOfficialPluginsPage() {
-    webView.evaluateJavascript(
+    webView?.evaluateJavascript(
       "(function(){return typeof window.__dshOpenOfficialPlugins==='function' && window.__dshOpenOfficialPlugins();})()",
     ) { result ->
       if (result != "true") {
@@ -5353,7 +5413,8 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun probeWorkspaceStreamReadOnly() {
-    if (!::webView.isInitialized || !isEngineSource(webView.url ?: "")) {
+    val webView = webView
+    if (webView == null || !isEngineSource(webView.url ?: "")) {
       showSimpleMessage("工作区数据流诊断", "DSH Host 页面未打开，不能执行数据流检查。")
       return
     }
@@ -5370,7 +5431,8 @@ class MainActivity : ComponentActivity() {
 
   /** Read-only authenticated Host RPC, separate from the Android file index. */
   private fun probeHostSessionsReadOnly() {
-    if (!::webView.isInitialized || !isEngineSource(webView.url ?: "")) {
+    val webView = webView
+    if (webView == null || !isEngineSource(webView.url ?: "")) {
       showSimpleMessage("Host 会话读取诊断", "没有已加载的 DSH Host 页面；无法判断会话是否存在。")
       return
     }
@@ -5454,11 +5516,20 @@ class MainActivity : ComponentActivity() {
       .show()
   }
 
-  private fun showSimpleMessage(title: String, message: String) {
+  private fun showSimpleMessage(title: String, message: String, retryGeneration: Long? = null) {
+    if (isFinishing || isDestroyed) return
     android.app.AlertDialog.Builder(this)
       .setTitle(title)
       .setMessage(message)
-      .setPositiveButton("确定", null)
+      .apply {
+        if (retryGeneration == null) setPositiveButton("确定", null)
+        else {
+          setNegativeButton("取消", null)
+          setPositiveButton("重新连接页面") { _, _ ->
+            if (retryGeneration == mainFrameNavigationGeneration.get()) showWeb()
+          }
+        }
+      }
       .show()
   }
 
@@ -5471,7 +5542,7 @@ class MainActivity : ComponentActivity() {
     // A browser picker has one callback slot. Reject overlapping chooser calls
     // rather than replacing an unresolved callback from the prior request.
     if (workspaceChoicePending || pendingPickCallback != null) {
-      webView.evaluateJavascript(
+      webView?.evaluateJavascript(
         "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
       )
       return
@@ -5486,14 +5557,14 @@ class MainActivity : ComponentActivity() {
         } else {
           val privateRoot = java.io.File(filesDir, "home")
           if (!privateRoot.isDirectory && !privateRoot.mkdirs()) {
-            webView.evaluateJavascript(
+            webView?.evaluateJavascript(
               "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
             )
             showSimpleMessage("私有工作区不可用", "无法打开应用私有存储目录。")
           } else {
             val resolved = privateRoot.canonicalPath
             ShellState.rememberWorkspacePath(this, resolved)
-            webView.evaluateJavascript(
+            webView?.evaluateJavascript(
               "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", " +
                 jsString(resolved) + ")", null,
             )
@@ -5502,14 +5573,14 @@ class MainActivity : ComponentActivity() {
       }
       .setNegativeButton("取消") { _, _ ->
         workspaceChoicePending = false
-        webView.evaluateJavascript(
+        webView?.evaluateJavascript(
           "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
         )
       }
       .setOnCancelListener {
         if (workspaceChoicePending) {
           workspaceChoicePending = false
-          webView.evaluateJavascript(
+          webView?.evaluateJavascript(
             "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
           )
         }
@@ -5538,11 +5609,11 @@ class MainActivity : ComponentActivity() {
     // absent. Settle the original DSH pick request now: merely notifying the
     // Web page about permission leaves that request waiting indefinitely,
     // and a later picker attempt can stack on the stale callback.
-    webView.evaluateJavascript(
+    webView?.evaluateJavascript(
       "window.__dshBridge?.onDirectoryPicked?.(" + jsString(callbackId) + ", null)", null,
     )
     openAllFilesAccessSettings()
-    webView.evaluateJavascript(
+    webView?.evaluateJavascript(
       "window.__dshBridge?.onPermissionRequired?.()", null,
     )
   }
@@ -6359,6 +6430,14 @@ class MainActivity : ComponentActivity() {
       visibility = View.VISIBLE
       setTextIsSelectable(true)
     }
+    retryPage = Button(this).apply {
+      text = "重新连接页面"
+      visibility = View.GONE
+      setOnClickListener {
+        pageRecovery.userRetry()
+        startEngineFlow()
+      }
+    }
     val repairRuntime = Button(this).apply {
       text = "修复运行时"
       setOnClickListener { repairRuntimeFlow() }
@@ -6441,6 +6520,7 @@ class MainActivity : ComponentActivity() {
     recoveryControls.forEach { it.visibility = View.GONE }
     guide.addView(engineStatus)
     guide.addView(progressText)
+    guide.addView(retryPage)
     guide.addView(repairRuntime)
     guide.addView(retry)
     guide.addView(safeMode)
@@ -6459,11 +6539,13 @@ class MainActivity : ComponentActivity() {
    * No external Termux installation is required.
    */
   private fun startEngineFlow(forceRestartUnready: Boolean = false) {
-    if (!engineFlowRunning.compareAndSet(false, true)) return
+    if (isFinishing || isDestroyed || profileMutationRunning.get() ||
+        !engineFlowRunning.compareAndSet(false, true)) return
     // Keep the service watchdog from racing an explicit stop/start retry.
     if (forceRestartUnready) EngineManager.beginMaintenance()
     runOnUiThread { showStartingState("正在连接 DeepSeek Harness…") }
     Thread {
+      var coldStart = false
       try {
         // The previous Web trial may have fallen back in preferences while
         // its original Node Host is still alive. Never treat that stale Host
@@ -6494,6 +6576,10 @@ class MainActivity : ComponentActivity() {
           return@Thread
         }
 
+        if (!forceRestartUnready) {
+          EngineManager.beginMaintenance()
+          coldStart = true
+        }
         if (forceRestartUnready && engineManager.isEngineProcessAlive()) {
           runOnUiThread {
             showStartingState("正在重新启动无响应的 DSH 引擎…",
@@ -6505,12 +6591,13 @@ class MainActivity : ComponentActivity() {
           }
         }
 
-        if (!engineManager.engineReady) {
+        val health = engineManager.runtimeHealth()
+        if (!health.ok) {
           runOnUiThread {
             progressText.visibility = View.VISIBLE
-            progressText.text = engineManager.runtimeHealth().describe()
+            progressText.text = health.describe()
             guideView.visibility = View.VISIBLE
-            webView.visibility = View.GONE
+            webView?.visibility = View.GONE
             engineStatus.text = "正在修复并解压内置运行时…"
           }
           val ok = engineManager.extractSnapshot { done, _ ->
@@ -6527,6 +6614,13 @@ class MainActivity : ComponentActivity() {
         runOnUiThread { showStartingState("正在启动 DSH 引擎…", "首次启动或插件较多时可能需要一些时间。") }
         var started = engineManager.startEngine(runtimeAlreadyChecked = true)
         var running = started && waitForEngineReady()
+
+        // A concurrent Service boot may still be preparing plugins. Its log
+        // still belongs to the previous process until the new child is spawned.
+        if (!running && EngineManager.STARTING.get()) {
+          runOnUiThread { showEngineFailure("引擎仍在准备启动，请稍后重试") }
+          return@Thread
+        }
 
         // A first-party plugin-tree collapse means /usr itself is incomplete.
         // Repair it transactionally once before touching any user profile state.
@@ -6547,10 +6641,12 @@ class MainActivity : ComponentActivity() {
               engineStatus.text = "正在自动修复运行时… " + done / 1024 / 1024 + " MB"
             }
           }
-          if (repaired) {
-            started = engineManager.startEngine(runtimeAlreadyChecked = true)
-            running = started && waitForEngineReady(60_000L)
+          if (!repaired) {
+            runOnUiThread { showEngineFailure("运行时自动修复失败，已停止后续启动") }
+            return@Thread
           }
+          started = engineManager.startEngine(runtimeAlreadyChecked = true)
+          running = started && waitForEngineReady(60_000L)
         }
 
         // A broken plugin/config must not permanently lock the user out of
@@ -6581,8 +6677,13 @@ class MainActivity : ComponentActivity() {
         runOnUiThread {
           showEngineFailure(if (engineManager.isEngineProcessAlive()) "引擎启动超时" else "引擎启动后退出")
         }
+      } catch (e: Exception) {
+        if (e is InterruptedException) Thread.currentThread().interrupt()
+        Log.e("DSH-Boot", "Host startup failed", e)
+        runOnUiThread { showEngineFailure("引擎启动异常（" + e.javaClass.simpleName + "）") }
       } finally {
         if (forceRestartUnready) EngineManager.endMaintenance()
+        if (coldStart) EngineManager.endMaintenance()
         engineFlowRunning.set(false)
       }
     }.start()
@@ -6599,7 +6700,8 @@ class MainActivity : ComponentActivity() {
     val startedAt = android.os.SystemClock.elapsedRealtime()
     while (android.os.SystemClock.elapsedRealtime() - startedAt < timeoutMs) {
       if (EngineProbe.check(250).optBoolean("running", false)) return true
-      if (!engineManager.isEngineProcessAlive()) return false
+      // The concurrent launch publishes ACTIVE_PROCESS before clearing STARTING.
+      if (!EngineManager.STARTING.get() && !engineManager.isEngineProcessAlive()) return false
 
       val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
       val delay = when {
@@ -6641,21 +6743,31 @@ class MainActivity : ComponentActivity() {
 
   /** Show the actual runtime/preload/engine.log failure instead of a generic message. */
   private fun showEngineFailure(prefix: String) {
-    val diag = engineManager.engineDiagnostics()
-    engineStatus.text = prefix + "。"
-    progressText.visibility = View.VISIBLE
-    progressText.text = if (diag.isBlank()) "未生成额外诊断日志。" else diag
+    if (isFinishing || isDestroyed) return
+    showStartingState(prefix + "。", "正在读取诊断…")
+    val generation = mainFrameNavigationGeneration.get()
     recoveryControls.forEach { it.visibility = View.VISIBLE }
-    showGuide()
+    Thread({
+      val diag = runCatching { engineManager.engineDiagnostics() }.getOrDefault("")
+      runOnUiThread {
+        if (!isFinishing && !isDestroyed && generation == mainFrameNavigationGeneration.get()) {
+          progressText.text = diag.ifBlank { "未生成额外诊断日志。" }
+        }
+      }
+    }, "dsh-boot-diagnostics").start()
   }
 
   /** Normal launches use a lightweight status view; recovery actions appear only after a real failure. */
   private fun showStartingState(message: String, detail: String = "") {
+    if (isFinishing || isDestroyed) return
+    mainFrameNavigationGeneration.incrementAndGet()
+    pendingPage = false
+    retryPage.visibility = View.GONE
     recoveryControls.forEach { it.visibility = View.GONE }
     engineStatus.text = message
     progressText.text = detail
     progressText.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
-    webView.visibility = View.GONE
+    webView?.visibility = View.GONE
     guideView.visibility = View.VISIBLE
   }
 
@@ -6668,7 +6780,7 @@ class MainActivity : ComponentActivity() {
         engineStatus.text = status
         progressText.visibility = View.VISIBLE
         guideView.visibility = View.VISIBLE
-        webView.visibility = View.GONE
+        webView?.visibility = View.GONE
       }
       try {
         statusFile.appendText(status + "\n")
@@ -6681,8 +6793,12 @@ class MainActivity : ComponentActivity() {
   private fun startEngineService() {
     try {
       startForegroundService(Intent(this, EngineService::class.java))
-    } catch (_: Exception) {
-      // Foreground-service start limits: service will start on next launch.
+      serviceStartDeferred = false
+    } catch (e: Exception) {
+      // Android can reject a foreground service if a long boot finished
+      // while the screen was locked. Retry once the Activity is visible.
+      serviceStartDeferred = true
+      Log.w("DSH-Boot", "Foreground service deferred: " + e.javaClass.simpleName)
     }
   }
 
@@ -6697,23 +6813,37 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  private fun showWeb() {
-    recoveryControls.forEach { it.visibility = View.GONE }
-    guideView.visibility = View.GONE
-    webView.visibility = View.VISIBLE
-    applyInterfaceModeSettings()
-    // In stable DSH 0.1.5-rc.2 the launch token remains valid for the lifetime
-    // of the Host process. Always prefer it on Activity recreation: if the
-    // WebView cookie was not flushed before Android killed the Activity, the
-    // token simply mints a fresh persistent cookie and redirects to clean /.
-    val startup = engineManager.webStartupUrl()
-    val target = if (startup.contains("?token=")) startup else EngineProbe.ENGINE_URL
-    webView.stopLoading()
-    webView.loadUrl(target)
+  private fun showPageFailure(detail: String) {
+    if (isFinishing || isDestroyed) return
+    showStartingState("DSH 页面未能打开", detail)
+    retryPage.visibility = View.VISIBLE
   }
 
-  private fun showGuide() {
-    webView.visibility = View.GONE
-    guideView.visibility = View.VISIBLE
+  private fun showWeb() {
+    if (isFinishing || isDestroyed) return
+    pendingPage = !foreground
+    if (pendingPage) return
+    try {
+      val view = webView ?: WebView(this).also { fresh ->
+        fresh.id = View.generateViewId()
+        webView = fresh
+        root.addView(fresh, 0, FrameLayout.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val inspector = WebViewInspector(this, fresh, ::isEngineSource)
+        webViewInspector = inspector
+        configureWebView(fresh, inspector)
+        inspector.start()
+      }
+      recoveryControls.forEach { it.visibility = View.GONE }
+      retryPage.visibility = View.GONE
+      guideView.visibility = View.GONE
+      view.visibility = View.VISIBLE
+      applyInterfaceModeSettings()
+      loadHostPage(view, renewing = false)
+    } catch (e: RuntimeException) {
+      webView?.let { releaseMainWebView(it) }
+      showPageFailure("无法初始化系统 WebView，请检查组件是否已启用并更新。" + e.javaClass.simpleName)
+    }
   }
+
 }

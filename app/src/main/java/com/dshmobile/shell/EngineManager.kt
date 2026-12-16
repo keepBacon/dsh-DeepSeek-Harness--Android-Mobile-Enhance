@@ -1088,13 +1088,16 @@ class EngineManager(private val context: Context, private val pickToken: String?
    * A repair must never destroy the last runnable /usr before a replacement has
    * been completely extracted and validated. User HOME is never touched here.
    */
-  fun clearBrokenRuntime() {
+  fun clearBrokenRuntime() = synchronized(PROCESS_LIFECYCLE_LOCK) {
     // Never lose the process handle or invalidate the installed runtime while
     // a previous Host is still running or its exit has not been confirmed.
     if (isEngineProcessAlive()) {
       throw java.io.IOException("旧 DSH 进程仍在运行，已取消运行时替换；请先在 Android 设置中强行停止应用")
     }
-    try { runtimeIdMarker.delete() } catch (_: Throwable) {}
+    STOP_GENERATION.incrementAndGet()
+    if (runtimeIdMarker.exists() && !runtimeIdMarker.delete()) {
+      throw java.io.IOException("无法标记运行时以进行修复")
+    }
     ACTIVE_PROCESS.set(null)
     engineProcess = null
   }
@@ -1107,13 +1110,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
    * releases working unchanged.
    */
   fun webStartupUrl(): String {
-    val log = try { if (engineLogFile.isFile) engineLogFile.readText() else "" } catch (_: Throwable) { "" }
-    val match = Regex("""https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/\?token=[^\s]+""")
-      .findAll(log)
-      .lastOrNull()
-      ?.value
-      ?.trimEnd('.', ',', ';', ')', ']', '}')
-    return match ?: EngineProbe.ENGINE_URL
+    val launch = HostLog.startupUrl(engineLogFile) ?: return EngineProbe.ENGINE_URL
+    // Keep the WebView and its cookie on our one allowed origin even if Node
+    // prints the loopback address as localhost or [::1].
+    return EngineProbe.ENGINE_URL + "/?token=" + launch.substringAfter("?token=")
   }
 
   /** Android startup checkpoint, never includes config, credentials or prompts. */
@@ -1361,10 +1361,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
   /** Last useful engine diagnostics for the recovery screen. */
   fun engineDiagnostics(maxChars: Int = 6000): String {
     val health = runtimeHealth()
-    val log = try {
-      if (engineLogFile.isFile) engineLogFile.readText() else ""
-    } catch (_: Throwable) { "" }
-    val tail = if (log.length <= maxChars) log else log.takeLast(maxChars)
+    val tail = HostLog.diagnosticTail(engineLogFile, maxChars)
     return buildString {
       append("DSH ").append(dshVersion())
       if (compatManifestFile.isFile) append(" · Android compat runtime")
@@ -1507,7 +1504,18 @@ class EngineManager(private val context: Context, private val pickToken: String?
     copyTree(stageHome, homeDir, emptySet(), overwrite = false)
   }
 
-  fun extractSnapshot(onProgress: (Long, Long) -> Unit): Boolean {
+  // Multiple Activity instances can overlap during recreation. Only one may
+  // install /usr, and a delayed second request must reuse the completed install.
+  fun extractSnapshot(onProgress: (Long, Long) -> Unit): Boolean = synchronized(RUNTIME_INSTALL_LOCK) {
+    if (engineReady) return@synchronized true
+    if (STARTING.get() || isEngineProcessAlive()) {
+      LAST_START_ERROR = "引擎正在启动或运行，已取消运行时替换"
+      return@synchronized false
+    }
+    installSnapshot(onProgress)
+  }
+
+  private fun installSnapshot(onProgress: (Long, Long) -> Unit): Boolean {
     val stageRoot = File(context.filesDir, ".runtime-stage-" + System.nanoTime())
     val stageUsr = File(stageRoot, "usr")
     val stageHome = File(stageRoot, "home")
@@ -1521,10 +1529,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
       // the previous /usr untouched.
       if (!stageRoot.mkdirs()) throw java.io.IOException("无法创建运行时暂存目录")
 
-      val fd = context.assets.openFd("snapshot.tar.xz")
+      val snapshotLength = context.assets.openFd("snapshot.tar.xz").use { it.length }
       SnapshotExtractor.extract(
         context.assets.open("snapshot.tar.xz"),
-        fd.length,
+        snapshotLength,
         stageRoot,
         preservedRoots = emptySet(),
         onProgress = onProgress,
@@ -2007,7 +2015,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
     }
 
     // 进程级 CAS：并发调用只有一个能真正启动（设备实证 EADDRINUSE 双启动）。
-    if (!STARTING.compareAndSet(false, true)) return true
+    synchronized(RUNTIME_INSTALL_LOCK) {
+      if (stopGeneration != STOP_GENERATION.get()) return false
+      if (!STARTING.compareAndSet(false, true)) return true
+    }
     return try {
       // This must run before the Host starts, not only before Android-native
       // plugin operations: Web marketplace plugins invoke DSH's plugin manager
@@ -3977,6 +3988,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
     private val ACTIVE_PROCESS = java.util.concurrent.atomic.AtomicReference<Process?>(null)
     private val ACTIVE_PROCESS_MODE = java.util.concurrent.atomic.AtomicReference<String?>(null)
     private val PROCESS_LIFECYCLE_LOCK = Any()
+    private val RUNTIME_INSTALL_LOCK = Any()
     private val STOP_GENERATION = java.util.concurrent.atomic.AtomicLong(0)
 
     /** One managed localhost dev server for browser-preview workflows. */
