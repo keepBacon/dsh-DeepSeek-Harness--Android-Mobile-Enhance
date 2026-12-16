@@ -461,6 +461,13 @@ class McpConfigManager(
       append("独立探测，不影响正在使用的 Host。\n")
       val successes = (0 until history.length()).count { history.optJSONObject(it)?.optBoolean("ok") == true }
       append("最近 ").append(history.length()).append(" 次探测，工具目录成功 ").append(successes).append(" 次\n")
+      val failures = (history.length() - 1 downTo 0).takeWhile {
+        history.optJSONObject(it)?.optBoolean("ok") == false
+      }.size
+      if (failures >= 3) {
+        append("连续失败 ").append(failures).append(" 次。项目目录默认暂时隐藏该服务，单独检测成功后恢复。\n")
+        append("服务开关不变，未重试工具调用。可用 mcp_recovery 查看检测建议。\n")
+      }
       append("本次探测上限 ").append(minOf(server.startupTimeoutMs, 9000)).append(" ms\n")
       if (complete && names != null) {
         append("工具 ").append(names.length()).append(" 个 · ").append(report.optInt("pages")).append(" 页\n")

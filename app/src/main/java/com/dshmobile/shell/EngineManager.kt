@@ -478,6 +478,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
     // launched to populate this offline inventory, even when safe mode is active.
     val labPattern = Regex("""(?m)^\s*tool\('([a-z0-9_]+)',\s*'([^']*)'""")
     for (module in listOf("dsh-apk-lab", "dsh-trace-lab", "dsh-mcp-lab",
+      "dsh-device-lab", "dsh-evidence-lab", "dsh-review-lab", "dsh-maintenance-lab", "dsh-remote-lab",
       "dsh-lab-core", "dsh-lab-project", "dsh-lab-browser")) {
       val entry = File(usrDir, "libexec/dsh-mobile/$module.mjs")
       if (!entry.isFile || entry.length() !in 1L..2_000_000L) continue
@@ -1485,6 +1486,11 @@ class EngineManager(private val context: Context, private val pickToken: String?
       File(rootUsr, "libexec/dsh-mobile/dsh-dev-process.mjs") to "usr/libexec/dsh-mobile/dsh-dev-process.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-dev-tasks.mjs") to "usr/libexec/dsh-mobile/dsh-dev-tasks.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-apk-lab.mjs") to "usr/libexec/dsh-mobile/dsh-apk-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-device-lab.mjs") to "usr/libexec/dsh-mobile/dsh-device-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-evidence-lab.mjs") to "usr/libexec/dsh-mobile/dsh-evidence-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-review-lab.mjs") to "usr/libexec/dsh-mobile/dsh-review-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-maintenance-lab.mjs") to "usr/libexec/dsh-mobile/dsh-maintenance-lab.mjs",
+      File(rootUsr, "libexec/dsh-mobile/dsh-remote-lab.mjs") to "usr/libexec/dsh-mobile/dsh-remote-lab.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-trace-lab.mjs") to "usr/libexec/dsh-mobile/dsh-trace-lab.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-mcp-lab.mjs") to "usr/libexec/dsh-mobile/dsh-mcp-lab.mjs",
       File(rootUsr, "libexec/dsh-mobile/dsh-lab-browser.mjs") to "usr/libexec/dsh-mobile/dsh-lab-browser.mjs",
@@ -3905,6 +3911,11 @@ class EngineManager(private val context: Context, private val pickToken: String?
       File(usrDir, "libexec/dsh-mobile/dsh-android-tool-spawn.mjs") to "usr/libexec/dsh-mobile/dsh-android-tool-spawn.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-toolchain-probe.mjs") to "usr/libexec/dsh-mobile/dsh-toolchain-probe.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-apk-lab.mjs") to "usr/libexec/dsh-mobile/dsh-apk-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-device-lab.mjs") to "usr/libexec/dsh-mobile/dsh-device-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-evidence-lab.mjs") to "usr/libexec/dsh-mobile/dsh-evidence-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-review-lab.mjs") to "usr/libexec/dsh-mobile/dsh-review-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-maintenance-lab.mjs") to "usr/libexec/dsh-mobile/dsh-maintenance-lab.mjs",
+      File(usrDir, "libexec/dsh-mobile/dsh-remote-lab.mjs") to "usr/libexec/dsh-mobile/dsh-remote-lab.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-trace-lab.mjs") to "usr/libexec/dsh-mobile/dsh-trace-lab.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-mcp-lab.mjs") to "usr/libexec/dsh-mobile/dsh-mcp-lab.mjs",
       File(usrDir, "libexec/dsh-mobile/dsh-lab-browser.mjs") to "usr/libexec/dsh-mobile/dsh-lab-browser.mjs",

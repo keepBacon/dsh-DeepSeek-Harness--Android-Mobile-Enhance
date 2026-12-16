@@ -136,6 +136,10 @@ export const coreTools=[
  tool('device_profile','Last Android device and opt-in self-test accessibility state. Does not collect device identifiers.'),
 ]
 const synonyms=[
+ [/设备采样|压力|整机/,'device_capture shizuku_session'],[/自测|无障碍|控件/,'ui_ device_profile'],
+ [/语音|录音|字幕/,'audio_notes'],[/重算|分析簿/,'analysis_book'],[/远程构建|云构建/,'remote_build remote_profile'],
+ [/工具清单|组件包|组件管理/,'pack_manager tool_author'],[/存储|磁盘|空间/,'storage_guard'],[/修复|插件冲突/,'repair_plan extension_lab'],
+ [/代码审查|源码关联/,'code_review_map'],[/多文件|变更集/,'change_set'],[/策略|恢复|隔离/,'mcp_policy mcp_recovery'],
  [/任务状态|排队|取消任务|任务进度/,'mcp_task_view'],[/目录大小|工具开销/,'mcp_schema_budget'],[/断点|续接|检查点/,'project_checkpoint context_guard'],
  [/安装包|反编译|逆向|签名|版本差异|资源/,'apk_ dex_index'],[/反编译|源码视图/,'apk_source_view'],[/签名/,'apk_signing'],
  [/崩溃|闪退|卡死|无响应/,'crash_timeline trace_case'],[/内存|线程|耗时/,'app_profile'],[/帧率|卡顿/,'frame_lab'],

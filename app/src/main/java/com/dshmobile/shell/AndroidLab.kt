@@ -21,6 +21,8 @@ object AndroidLab {
   private val sampling = AtomicBoolean()
   // Only populated by an explicit tap on a completed reading. Consume once
   // on the next DSH foreground refresh, never request a measurement over MCP.
+  private val nextUiRun = java.util.concurrent.atomic.AtomicReference<String?>(null)
+  internal fun offerUiRun(value: JSONObject) { nextUiRun.set(value.toString()) }
   private val nextPressure = java.util.concurrent.atomic.AtomicReference<String?>(null)
   internal fun offerPressure(value: JSONObject) { nextPressure.set(value.toString()) }
   internal fun clearPressure() { nextPressure.set(null) }
@@ -55,6 +57,10 @@ object AndroidLab {
       try {
         val snapshot = ShizukuSupport.statusJson(app)
         val now = System.currentTimeMillis()
+        val uiRun = nextUiRun.getAndSet(null)?.let { JSONObject(it) }
+        if (uiRun != null && now - uiRun.optLong("sampledAtMs") in 0L..60000L) {
+          snapshot.put("sharedUiRun", uiRun)
+        }
         val reading = nextPressure.getAndSet(null)?.let { JSONObject(it) }
         if (reading != null && snapshot.getJSONObject("shizuku").optBoolean("canProbe") &&
             now - reading.optLong("sampledAtMs") in 0L..60000L) {

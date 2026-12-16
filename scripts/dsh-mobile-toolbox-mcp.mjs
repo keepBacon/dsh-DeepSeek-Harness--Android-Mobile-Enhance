@@ -18,6 +18,11 @@ import { probeToolchain, probePythonBuildChild } from './dsh-toolchain-probe.mjs
 import { boundedSpawn } from './dsh-bounded-spawn.mjs'
 import { devTaskTools, devTaskCall, isDevTaskTool } from './dsh-dev-tasks.mjs'
 import { devRun } from './dsh-dev-process.mjs'
+import { deviceTools, deviceCall } from './dsh-device-lab.mjs'
+import { evidenceTools, evidenceCall } from './dsh-evidence-lab.mjs'
+import { reviewTools, reviewCall } from './dsh-review-lab.mjs'
+import { maintenanceTools, maintenanceCall } from './dsh-maintenance-lab.mjs'
+import { remoteTools, remoteCall } from './dsh-remote-lab.mjs'
 import { apkLabTools, apkLabCall } from './dsh-apk-lab.mjs'
 import { traceLabTools, traceLabCall } from './dsh-trace-lab.mjs'
 import { mcpLabTools, mcpLabCall, mcpLabRequest } from './dsh-mcp-lab.mjs'
@@ -46,7 +51,14 @@ const MAX_HTTP_CAPTURE=4*1024*1024
 const fileSchema={type:'object',properties:{path:{type:'string',description:'Absolute path or path relative to the MCP working directory.'}},required:['path'],additionalProperties:false}
 const analysisTools=[...apkLabTools,...traceLabTools]
 const routable=new Set(analysisTools.map(t=>t.name))
-const labTools=[...analysisTools,...coreTools,...mcpLabTools,...browserTools,...projectTools]
+const features=[
+ [deviceTools,deviceCall],
+ [evidenceTools,evidenceCall],
+ [reviewTools,reviewCall],
+ [maintenanceTools,maintenanceCall],
+ [remoteTools,remoteCall],
+]
+const labTools=[...analysisTools,...coreTools,...mcpLabTools,...browserTools,...projectTools,...features.flatMap(([items])=>items)]
 const labNames=new Set(labTools.map(t=>t.name))
 const tools=[...labTools,...codeTools,...codeV3Tools,...codeV4Tools,...codeAstTools,...codeWorkflowTools,...luaTools,...inspectorTools,...workspaceTools,...lspTools,...projectFileTools,...projectBuildTools,...devPlanTools,...devTaskTools,readPageTool,
  {name:'android_shell_health',description:'Diagnose embedded DSH Node/Bash/PRoot and actual CLI wrappers (Bash, Python, curl, Git, rg). Reports per-command execution failures rather than only checking entrypoint existence. Wrapper may initialize private mountpoint directories; user HOME contents are not cleared.',inputSchema:{type:'object',properties:{probeExecutables:{type:'boolean',default:true}},additionalProperties:false}},
@@ -435,7 +447,8 @@ async function call(name,a={},signal){
  }
  if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route','mcp_schema_budget'].includes(name)?await basicDefinitions():[],signal))
  if(mcpLabTools.some(t=>t.name===name))return mcpLabCall(name,a,labContext(await basicDefinitions()))
- if(projectTools.some(t=>t.name===name))return projectCall(name,a,labContext())
+ for(const [items,handler] of features)if(items.some(t=>t.name===name))return handler(name,a,labContext([],signal))
+ if(projectTools.some(t=>t.name===name))return projectCall(name,a,labContext([],signal))
  if(browserTools.some(t=>t.name===name))return browserCall(name,a,undefined,signal)
  if(isDevPlanTool(name))return devPlanCall(name,a)
  if(isProjectFileTool(name))return projectFileCall(name,a)

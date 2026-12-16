@@ -73,14 +73,22 @@ final class WorkbenchFiles {
 
   /** No external paths or filenames are accepted. Interrupted exports leave no finished report. */
   static String exportSummary(File root, String summary) throws IOException {
+    return exportText(root, summary, "dsh-report-", ".txt");
+  }
+
+  static String exportPressure(File root, String csv) throws IOException {
+    return exportText(root, csv, "dsh-pressure-", ".csv");
+  }
+
+  private static String exportText(File root, String summary, String prefix, String suffix) throws IOException {
     if (summary.isEmpty() || summary.length() > 65536) throw new IOException("报告长度无效");
     Path base = root.getAbsoluteFile().toPath();
     if (base.getParent() == null || !base.equals(root.getCanonicalFile().toPath()) ||
         !Files.isDirectory(base, LinkOption.NOFOLLOW_LINKS)) throw new IOException("工作区已变更");
     if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-    String name = "dsh-report-" + UUID.randomUUID();
+    String name = prefix + UUID.randomUUID();
     Path pending = base.resolve("." + name + ".part");
-    Path report = base.resolve(name + ".txt");
+    Path report = base.resolve(name + suffix);
     byte[] bytes = summary.getBytes(StandardCharsets.UTF_8);
     boolean created = false;
     try {

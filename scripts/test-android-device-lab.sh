@@ -55,5 +55,17 @@ assert code.count(".performAction(") == 1 and "node.performAction(AccessibilityN
 assert "node.isPassword || node.isEditable" in code
 assert "root.windowId != window" in code
 assert all(term not in code for term in ["node.text", "event.text", "dispatchGesture", "performGlobalAction"])
+trial = (shell / "DeviceButtonTrial.kt").read_text()
+assert "buttonTrial.cancel" in ui and "if (buttonTrial.running) return" in ui
+for hook in ("onPause", "onDestroy", "onWindowFocusChanged"):
+    assert "buttonTrial.cancel" in ui.split("override fun " + hook, 1)[1].split("\n  }", 1)[0]
+assert trial.count("DeviceLabAccessibilityService.check(activity, true)") == 1
+assert trial.count("DeviceLabAccessibilityService.check(activity, false)") == 2
+assert "handler.removeCallbacks(tick)" in trial and "epoch++" in code
+assert "WindowManager.LayoutParams.FLAG_SECURE" in trial and "target.draw(canvas)" in trial
+assert "target.id != R.id.device_lab_target" in trial and "frame.recycle()" in trial
+assert "share.setOnClickListener" in trial and trial.count("AndroidLab.offerUiRun(") == 1
+assert all(term not in trial for term in ("performAction(", "performClick(", "takeScreenshot", "rootInActiveWindow",
+                                        "performGlobalAction", "target.text", "event.text", "node.text", "java.io."))
 print("Device lab wiring and resource contracts passed")
 PY

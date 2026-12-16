@@ -91,9 +91,24 @@ object ApkWorkbench {
   )
 
   private val metrics = listOf("firstFrameMs", "readyMs", "launchMs", "frameMs", "refreshHz",
-    "cpuPct", "memoryMiB", "threads", "gcPauseMs", "gcCount", "methodMs")
+    "cpuPct", "memoryMiB", "threads", "gcPauseMs", "gcCount", "methodMs",
+    "memAvailableKiB", "memTotalKiB", "swapFreeKiB", "swapTotalKiB", "cpuSome10", "cpuSome60", "cpuSome300", "memorySome10", "memorySome60", "memorySome300", "ioSome10", "ioSome60", "ioSome300")
 
   private val metricNames = mapOf(
+    "memAvailableKiB" to "可用内存",
+    "memTotalKiB" to "总内存",
+    "swapFreeKiB" to "可用交换空间",
+    "swapTotalKiB" to "总交换空间",
+    "cpuSome10" to "CPU等待 10 秒",
+    "cpuSome60" to "CPU等待 60 秒",
+    "cpuSome300" to "CPU等待 300 秒",
+    "memorySome10" to "内存等待 10 秒",
+    "memorySome60" to "内存等待 60 秒",
+    "memorySome300" to "内存等待 300 秒",
+    "ioSome10" to "I/O等待 10 秒",
+    "ioSome60" to "I/O等待 60 秒",
+    "ioSome300" to "I/O等待 300 秒",
+
     "firstFrameMs" to "首帧", "readyMs" to "可交互", "launchMs" to "启动",
     "frameMs" to "帧间隔或耗时", "refreshHz" to "刷新率", "cpuPct" to "CPU",
     "memoryMiB" to "内存", "threads" to "线程数", "gcPauseMs" to "GC 暂停",
@@ -257,6 +272,7 @@ object ApkWorkbench {
         }
         rows(data.optJSONArray("groups"), 8) { group ->
           line("\n" + groupName(group))
+          if (group.optString("source") == "dsh-pressure") line("整机压力来自重叠时间窗口，等待占比不能视为应用 CPU 用量")
           if (group.optString("source") == "dsh-process-java-heap") line("当前进程，CPU 以单核为基准，内存仅含 Java 堆")
           val stats = group.optJSONObject("metrics")
           for (key in metrics) stats?.optJSONObject(key)?.let { metric ->

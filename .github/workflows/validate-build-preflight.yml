@@ -268,6 +268,11 @@ jobs:
           bash scripts/test-android-apk-workbench.sh
           bash scripts/test-android-device-lab.sh
           node scripts/test-dsh-apk-lab.mjs
+          node scripts/test-dsh-device-lab.mjs
+          node scripts/test-dsh-evidence-lab.mjs
+          node scripts/test-dsh-review-lab.mjs
+          node scripts/test-dsh-maintenance-lab.mjs
+          node scripts/test-dsh-remote-lab.mjs
           node scripts/test-dsh-trace-lab.mjs
           node scripts/test-dsh-mcp-lab.mjs
           node scripts/test-dsh-lab-integration.mjs

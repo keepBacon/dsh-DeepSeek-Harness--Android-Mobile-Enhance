@@ -1574,7 +1574,7 @@ install_mobile_mcp_toolbox() {
   cp "$MOBILE_MCP_TOOLBOX" "$dest"
   # Keep the same ESM dependency tree as the GitHub ARM64 overlay.
   local dependency
-  for dependency in dsh-apk-lab dsh-trace-lab dsh-mcp-lab dsh-lab-core dsh-lab-browser dsh-lab-project \
+  for dependency in dsh-apk-lab dsh-trace-lab dsh-device-lab dsh-evidence-lab dsh-review-lab dsh-maintenance-lab dsh-remote-lab dsh-mcp-lab dsh-lab-core dsh-lab-browser dsh-lab-project \
     dsh-dev-plan dsh-dev-process dsh-dev-tasks dsh-bounded-spawn dsh-toolchain-probe dsh-project-language \
     dsh-inspector-tools dsh-project-index dsh-workspace-lsp dsh-workspace-files dsh-lsp-session dsh-project-build; do
     cp "$ROOT/scripts/$dependency.mjs" "$(dirname "$dest")/$dependency.mjs"

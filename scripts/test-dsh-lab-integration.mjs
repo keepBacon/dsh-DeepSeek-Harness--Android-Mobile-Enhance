@@ -22,7 +22,23 @@ try{
  await privateDir()
  const {tools,total}=await call('tool_registry_list')
  assert.equal(total,new Set([...tools,...basicTools].map(t=>t.name)).size-basicTools.length)
- assert.ok(total>=201)
+ const required=`
+  apk_case apk_delta apk_signing apk_resources dex_index apk_source_view
+  apk_native_map apk_provenance trace_case app_launch_lab frame_lab crash_timeline
+  app_profile trace_compare shizuku_status shizuku_session device_profile device_capture
+  ui_snapshot ui_query ui_action ui_visual ui_scenario mcp_inventory
+  mcp_diagnose mcp_refresh mcp_policy mcp_recovery mcp_resources mcp_task_view
+  catalog_search tool_route artifact_page pack_manager tool_author code_review_map
+  change_set build_triage regression_lab project_checkpoint startup_report runtime_doctor
+  storage_guard extension_lab repair_plan image_text screen_compare video_evidence
+  audio_notes metrics_table metrics_compare metrics_plot analysis_book remote_profile
+  transfer_plan remote_build release_stage browser_preflight browser_read browser_flow
+  browser_test memory_store memory_recall context_guard
+ `.trim().split(/\s+/)
+ const names=new Set(tools.map(t=>t.name))
+ assert.equal(required.length,64)
+ for(const name of required)assert.ok(names.has(name),'Missing planned entry '+name)
+ assert.ok(total>=224)
  const catalog=(await call('catalog_search',{query:'崩溃'})).results
  assert.ok(catalog.some(t=>t.name==='crash_timeline'))
  assert.equal((await call('catalog_search',{query:'file_hash'})).results[0].provider,'basic_tools')

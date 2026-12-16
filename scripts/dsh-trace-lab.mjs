@@ -7,6 +7,7 @@ import * as zlib from 'node:zlib'
 
 const MiB=1024*1024
 const units={
+ memAvailableKiB:'KiB',memTotalKiB:'KiB',swapFreeKiB:'KiB',swapTotalKiB:'KiB',cpuSome10:'%',cpuSome60:'%',cpuSome300:'%',memorySome10:'%',memorySome60:'%',memorySome300:'%',ioSome10:'%',ioSome60:'%',ioSome300:'%',
  firstFrameMs:'ms',readyMs:'ms',launchMs:'ms',frameMs:'ms',refreshHz:'Hz',
  cpuPct:'%',memoryMiB:'MiB',threads:'count',gcPauseMs:'ms',gcCount:'count',methodMs:'ms',
 }
@@ -378,6 +379,7 @@ function numeric(v,key) {
  if(v===''||v==null)return null
  if(typeof v!=='number'&&(typeof v!=='string'||v.length>40||!/^\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(v)))throw Error('non-numeric measurement')
  const n=Number(v)
+ if((key.endsWith('KiB')&&!Number.isSafeInteger(n))||(key.includes('Some')&&n>100))throw Error('invalid device pressure reading')
  if(!Number.isFinite(n)||n<0||n>Number.MAX_SAFE_INTEGER||(key==='threads'&&!Number.isInteger(n))||(key==='refreshHz'&&(!n||n>2000)))throw Error('out of range measurement')
  return n
 }
@@ -574,6 +576,7 @@ function groups(rows,selected,plot=false) {
  }
  return [...byGroup.values()].map(group=>{
   const result={...group[0].attrs,metrics:{}}
+  if(result.source==='dsh-pressure')result.scope='Device-wide memory and PSI some percentages. Overlapping kernel time windows, not per-application CPU usage.'
   if(result.source==='dsh-process-java-heap')result.scope='Android foreground app process. CPU per core, memoryMiB is Java heap in use and gcCount is the interval delta.'
   for(const k of selected){
    if(!group.some(r=>Object.hasOwn(r.values,k)))continue

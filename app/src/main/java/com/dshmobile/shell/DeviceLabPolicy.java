@@ -25,6 +25,54 @@ final class DeviceLabPolicy {
         && expectedViewId.equals(viewId) && visible && enabled && clickable && !sensitive;
   }
 
+  /** One command per transition, using monotonic time. A stopped trial can never issue another click. */
+  static final class Trial {
+    enum Action { WAIT, CLICK, VERIFY, EXPIRED, LOST, UNEXPECTED, STOPPED }
+    private final long started, connection;
+    private final int initial;
+    private long sentAt = -1, changedAt = -1;
+    private boolean stopped;
+
+    Trial(long now, long connection, int count) {
+      started = now;
+      this.connection = connection;
+      initial = count;
+    }
+
+    void cancel() { stopped = true; }
+
+    Action poll(long now, long epoch, boolean ready, int count) {
+      if (stopped) return Action.STOPPED;
+      if (!ready || epoch != connection) return finish(Action.LOST);
+      if (now < started || now - started >= 5000L) return finish(Action.EXPIRED);
+      if (sentAt < 0) {
+        if (count != initial) return finish(Action.UNEXPECTED);
+        if (now - started < 1200L) return Action.WAIT;
+        sentAt = now;
+        return Action.CLICK;
+      }
+      if (now - sentAt >= 2400L) return finish(Action.EXPIRED);
+      if (count == initial && changedAt < 0) return Action.WAIT;
+      if ((long)count - initial != 1L) return finish(Action.UNEXPECTED);
+      if (changedAt < 0) changedAt = now;
+      return now - changedAt >= 300L ? finish(Action.VERIFY) : Action.WAIT;
+    }
+
+    private Action finish(Action action) {
+      stopped = true;
+      return action;
+    }
+  }
+
+  // The inputs are in-memory drawings of the single test widget, never window captures.
+  static int changedPixels(int[] before, int[] after) {
+    if (before == null || after == null || before.length != after.length ||
+        before.length == 0 || before.length > 360 * 128) return -1;
+    int count = 0;
+    for (int i = 0; i < before.length; i++) if (before[i] != after[i]) count++;
+    return count;
+  }
+
   // One visible foreground request at a time. Losing focus invalidates any late callback.
   static final class Request {
     private int generation;

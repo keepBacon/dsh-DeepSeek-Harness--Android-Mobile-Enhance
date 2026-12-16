@@ -1,13 +1,14 @@
-// DSH mobile MCP catalog. The MCP methods below only read built-in definitions
-// and the redacted snapshots maintained by Android. No model-supplied command,
-// URL, path, server argument, header or credential is accepted for probing.
-import { open } from 'node:fs/promises'
+// DSH mobile MCP catalog. Android owns the service settings and probes. A
+// separate project-local index filters catalog views only. No model-supplied
+// command, URL, server argument, header or credential is accepted for probing.
+import { open, lstat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
+import { labHome, privateDir } from './dsh-lab-core.mjs'
 
 const names = /^[A-Za-z0-9._-]{1,128}$/
 const namespace = /^[A-Za-z0-9_-]{1,32}$/
@@ -15,18 +16,30 @@ const versions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05']
 const MAX_NAMES = 512, MAX_BYTES = 2 * 1024 * 1024
 const fail = reason => { throw new Error(reason) }
 const serverArg = {type:'string',pattern:namespace.source}
+const projectArg = {type:'string',minLength:1,maxLength:96,description:'Explicit project label. Omitting this reads the original catalog.'}
+const toolArg = {type:'string',pattern:names.source}
+const toolList = {type:'array',items:toolArg,uniqueItems:true,maxItems:MAX_NAMES}
 const limitArg = {type:'integer',minimum:1,maximum:100,default:40}
 function tool(name,description,properties,required=[]) {
   return {name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}}
 }
 export const mcpLabTools = [
-  tool('mcp_inventory','Browse built-in and saved Android MCP tool names, collisions and independent snapshot age. No connections or execution.',{server:serverArg,offset:{type:'integer',minimum:0},limit:limitArg}),
+  tool('mcp_inventory','Browse saved Android MCP and built-in tools, collisions and snapshot age. Provide project to apply its catalog rules.',{server:serverArg,project:projectArg,offset:{type:'integer',minimum:0},limit:limitArg}),
   tool('mcp_diagnose','Inspect budgets, last eight manual probes, failures and recovery hints. Does not open a live connection.',{server:serverArg},['server']),
-  tool('mcp_refresh','Re-read a saved server catalog and compare with this session’s last refresh. For fresh network or stdio discovery use 检测目录 in Android MCP settings.',{server:serverArg},['server']),
+  tool('mcp_refresh','Re-read saved tool names and compare with this session’s previous refresh in the same project view. Use 检测目录 in Android for discovery.',{server:serverArg,project:projectArg},['server']),
+  tool('mcp_policy','Show a project’s saved filters or preview one server. Explicit deny wins. Omit allow to include all eligible names. Save replaces the rule. Save and reset need ifRevision from show or preview. Does not change Host permissions or live calls.',{
+    server:serverArg,project:projectArg,action:{type:'string',enum:['show','preview','save','reset'],default:'show'},
+    enabled:{type:'boolean'},allow:toolList,deny:toolList,tool:toolArg,
+    isolateAfter:{type:'integer',minimum:1,maximum:8,default:3},
+    ifRevision:{type:'string',pattern:'^[a-f0-9]{64}$'}
+  },['project']),
+  tool('mcp_recovery','Plan serial manual probes of saved Android services within a time budget. Inspect failure streaks, project isolation, and recovery steps. No retry, network access, or Host changes.',{
+    server:serverArg,project:projectArg,budgetMs:{type:'integer',minimum:1000,maximum:288000}
+  }),
   tool('mcp_resources','Browse saved resource and prompt labels for server; omit server to list or preview local DSH resources and templates. Never fetches peer contents.',{
     server:serverArg,kind:{type:'string',enum:['resources','prompts']},offset:{type:'integer',minimum:0},limit:limitArg,
     uri:{type:'string',maxLength:256},prompt:{type:'string',enum:['apk_review','performance_review','mcp_review']},
-    project:{type:'string',maxLength:64}
+    project:projectArg
   }),
 ]
 
@@ -125,16 +138,24 @@ async function catalog(ctx) {
   try {
     const roster=await snapshot(dir,'servers.json')
     if(roster.schema!==1||!Array.isArray(roster.servers)||roster.servers.length>32) fail('invalid roster')
-    const seen=new Set(rows.map(r=>r.server))
+    const existing=new Set(rows.map(r=>r.server))
+    const unique=(s,key)=>roster.servers.filter(other=>other?.[key]===s[key]).length===1
+    let omitted=0
+    // A malformed row should not hide other services. Treat duplicate identities
+    // as ambiguous and omit every row that claims one of those identities.
     for(const s of roster.servers) {
-      if(typeof s?.name!=='string'||!namespace.test(s.name)||seen.has(s.name)||typeof s.id!=='string'||
-         !/^[a-f0-9]{32}$/.test(s.id)||!/^[a-f0-9]{64}$/.test(s.revision)||
-         !['stdio','streamable-http'].includes(s.transport)) fail('invalid roster')
-      seen.add(s.name)
+      if(typeof s?.name!=='string'||!namespace.test(s.name)||existing.has(s.name)||typeof s.id!=='string'||
+         !/^[a-f0-9]{32}$/.test(s.id)||typeof s.revision!=='string'||!/^[a-f0-9]{64}$/.test(s.revision)||
+         !['stdio','streamable-http'].includes(s.transport)||!unique(s,'name')||!unique(s,'id')){
+        omitted++
+        continue
+      }
+      const row=await external(dir,s)
+      // Avoid exposing Android IDs, endpoint hashes or launch details in responses.
+      identities.set(row,s.id+':'+s.revision)
+      rows.push(row)
     }
-    // Read each separately to keep peak memory low when all 32 servers are enabled.
-    for(const s of roster.servers) rows.push(await external(dir,s))
-    return {rows,externalStatus:'android_snapshot'}
+    return {rows,externalStatus:omitted?'partial':'android_snapshot',omitted}
   } catch {return {rows:builtins(ctx),externalStatus:'unavailable'}}
 }
 const summary = ({names,history,directories,...row})=>({...row,toolCount:names.length})
@@ -185,22 +206,184 @@ function savedResources(row,a){
 function select(rows,server) {
   return rows.find(v=>v.server===server)||fail('Unknown MCP server. Check mcp_inventory and Android settings.')
 }
-function inventory({rows,externalStatus},a) {
+// Project rules are data for local catalog views. Neither the Android config
+// writer nor the Host consumes these filters. Never silently fall back to the
+// unfiltered view if the project index is unavailable.
+const identities=new WeakMap()
+const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const identity=row=>hash([row.server,identities.get(row)??row.source])
+const policyScope='project catalog only; Host registration and calls are unchanged'
+function projectKey(project){
+  if(typeof project!=='string'||!project.trim()||project.length>96||project.trim()!==project||
+    /[\p{Cc}\p{Cf}]/u.test(project)||!project.isWellFormed())fail('Invalid project label')
+  return hash(['catalog-v1',project])
+}
+function normalizeRule(rule){
+  function list(value){
+    if(!Array.isArray(value)||value.length>MAX_NAMES||!value.every(validName))fail('Invalid tool list')
+    return [...new Set(value)].sort()
+  }
+  const enabled=rule.enabled===undefined?true:rule.enabled
+  const isolateAfter=rule.isolateAfter===undefined?3:rule.isolateAfter
+  if(typeof enabled!=='boolean'||!Number.isInteger(isolateAfter)||isolateAfter<1||isolateAfter>8)fail('Invalid catalog rule')
+  return {enabled,isolateAfter,...(rule.allow!==undefined?{allow:list(rule.allow)}:{}),deny:list(rule.deny===undefined?[]:rule.deny)}
+}
+async function projectIndex(project,write,fn){
+  const key=projectKey(project)
+  const dir=write?await privateDir():labHome()
+  const file=join(dir,'mcp-catalog-v1.sqlite')
+  let db,absent=false
+  try{
+    if(!(await lstat(dir)).isDirectory())fail('Invalid catalog directory')
+    for(const suffix of ['','-journal','-wal','-shm']){
+      const s=await lstat(file+suffix).catch(e=>{if(e.code!=='ENOENT')throw e})
+      if(s&&(!s.isFile()||s.nlink!==1))fail('Invalid catalog storage')
+      if(!s&&!suffix&&!write)absent=true
+    }
+  }catch(e){
+    if(!write&&e.code==='ENOENT')absent=true
+    else fail('Project catalog storage unavailable')
+  }
+  if(absent)return fn(new Map())
+  try{
+    const {DatabaseSync}=await import('node:sqlite')
+    db=new DatabaseSync(file,{readOnly:!write,allowExtension:false,timeout:1000})
+    db.exec('PRAGMA trusted_schema=OFF')
+    if(write)db.exec('CREATE TABLE IF NOT EXISTS rules(project TEXT,server TEXT,identity TEXT,rule TEXT,PRIMARY KEY(project,server))')
+    db.exec(write?'BEGIN IMMEDIATE':'BEGIN')
+    const existing=db.prepare('SELECT server,identity,rule FROM rules WHERE project=? LIMIT 65').all(key)
+    if(existing.length>64)fail('Project catalog exceeds capacity')
+    const rules=new Map(existing.map(entry=>{
+      if(typeof entry.server!=='string'||!namespace.test(entry.server)||typeof entry.identity!=='string'||!/^[a-f0-9]{64}$/.test(entry.identity)||typeof entry.rule!=='string'||entry.rule.length>140000)fail('Invalid saved rule')
+      return [entry.server,{identity:entry.identity,rule:normalizeRule(JSON.parse(entry.rule))}]
+    }))
+    const result=fn(rules,(row,rule)=>{
+      if(rule===null)db.prepare('DELETE FROM rules WHERE project=? AND server=?').run(key,row.server)
+      else{
+        if(!rules.has(row.server)&&rules.size>=64)fail('Reset an unused rule first')
+        if(!rules.has(row.server)&&db.prepare('SELECT count(*) n FROM rules').get().n>=1024)fail('Catalog rule limit reached')
+        db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?,?,?)').run(key,row.server,identity(row),JSON.stringify(rule))
+      }
+    })
+    db.exec('COMMIT')
+    return result
+  }catch(e){
+    if(e.code||e instanceof SyntaxError)fail('Project catalog unavailable. Unfiltered inventory remains available without project.')
+    throw e
+  }finally{db?.close()}
+}
+function filtered(row,saved){
+  const rule=saved?.rule??normalizeRule({})
+  const failures=diagnosis(row).consecutiveFailures
+  const reason=row.enabled===false?'server_disabled':!rule.enabled?'project_disabled':
+    saved&&saved.identity!==identity(row)?'server_changed':failures>=rule.isolateAfter?'isolated':
+    ['declared','snapshot','stale'].includes(row.state)?null:row.state
+  const deny=new Set(rule.deny),allow=rule.allow&&new Set(rule.allow)
+  const decision=name=>reason||(deny.has(name)?'explicit_deny':allow&&!allow.has(name)?'outside_allow_list':null)
+  const visible=row.names.filter(name=>!decision(name))
+  return {rule,decision,row:{...row,names:visible,filter:{reason,configured:!!saved,
+    revision:hash(rule),isolateAfter:rule.isolateAfter,hidden:row.names.length-visible.length}}}
+}
+async function scoped(view,project){
+  if(project===undefined)return view
+  return projectIndex(project,false,rules=>({...view,scope:policyScope,project,
+    rows:view.rows.map(r=>filtered(r,rules.get(r.server)).row)}))
+}
+async function policy(view,a){
+  const action=a.action??'show'
+  const write=action==='save'||action==='reset'
+  if(!['show','preview','save','reset'].includes(action))fail('Unknown catalog rule action')
+  if(a.tool!==undefined&&!validName(a.tool))fail('Invalid tool name')
+  const options=['enabled','allow','deny','isolateAfter'].some(k=>a[k]!==undefined)
+  if(options&&(action==='show'||action==='reset'))fail('Choose preview or save to specify rules')
+  if(action==='save'&&!options)fail('Specify a replacement rule')
+  if(a.server===undefined&&action==='show'&&a.tool===undefined){
+    return projectIndex(a.project,false,rules=>({scope:policyScope,project:a.project,action,hostChanged:false,
+      filters:[...rules.keys()].sort().map(server=>({server,present:view.rows.some(r=>r.server===server)}))}))
+  }
+  if(typeof a.server!=='string'||!namespace.test(a.server))fail('Choose one server for the catalog rule')
+  const found=view.rows.find(r=>r.server===a.server)
+  return projectIndex(a.project,write,(rules,save)=>{
+    // A deleted Android service must not leave an unremovable rule. Only
+    // inspect or clear that entry until the server exists again.
+    if(!found&&(!rules.has(a.server)||!['show','reset'].includes(action)))fail('Unknown MCP server')
+    const row=found??{server:a.server,source:'missing',state:'not_configured',names:[],enabled:false}
+    const current=rules.get(row.server)
+    const revision=value=>hash([projectKey(a.project),identity(row),value??null])
+    if(write&&a.ifRevision!==revision(current))fail('Read the current catalog policy revision before saving or resetting')
+    let entry=current
+    if(action==='reset')entry=undefined
+    if(action==='save'||action==='preview')entry={identity:identity(row),rule:normalizeRule(a)}
+    if(write)save(row,entry?.rule??null)
+    const result=filtered(row,entry)
+    const value=result.row
+    const toolReason=a.tool?(result.decision(a.tool)||(!row.names.includes(a.tool)?'not_listed':null)):null
+    // A preview returns the revision required to commit the proposal. No
+    // permission to invoke an actual tool is implied by catalog visibility.
+    return {project:a.project,server:a.server,action,scope:policyScope,hostChanged:false,
+      revision:revision(write?entry:current),configured:!!(write?entry:current),
+      rule:result.rule,state:row.state,reason:value.filter.reason,visibleCount:value.names.length,
+      hiddenCount:value.filter.hidden,examples:value.names.slice(0,16),
+      ...(a.tool?{tool:a.tool,visible:!toolReason,toolReason}:{})}
+  })
+}
+
+// Plan whole manual probes, not theoretical partial waits. The order favors
+// unresolved services. Each slot reserves the full native probe ceiling.
+function recovery(view,a){
+  const rows=a.server!==undefined?[select(view.rows,a.server)]:view.rows.filter(r=>r.source==='android')
+  if(rows.some(r=>r.source!=='android'))fail('Recovery requires a configured Android server')
+  const total=a.budgetMs??rows.reduce((n,r)=>n+Math.min(9000,r.startupTimeoutMs),0)
+  if(a.budgetMs!==undefined&&(!Number.isSafeInteger(total)||total<1000||total>288000))fail('Invalid recovery budget')
+  const servers=rows.map(row=>{
+    const d=diagnosis(row)
+    const status=row.filter?.reason
+    const isolated=status==='isolated'
+    const skip=['disabled','preflight_failed'].includes(row.state)||['project_disabled','server_changed'].includes(status)
+    const healthy=row.state==='snapshot'&&!d.failedKinds.length
+    const waitMs=Math.min(9000,row.startupTimeoutMs)
+    const result={server:row.server,state:row.state,filter:row.filter??null,isolated,failedKinds:d.failedKinds,
+      consecutiveFailures:d.consecutiveFailures,lastAttemptAt:row.lastProbe?.at??null,lastCatalogAt:row.catalogAt,
+      startupTimeoutMs:row.startupTimeoutMs,toolCallTimeoutMs:row.toolCallTimeoutMs,probeLimitMs:waitMs,
+      lastReason:row.lastProbe?.reason??null,lastStage:row.lastProbe?.stage??null,
+      action:skip?'check_settings':healthy?'no_action':'manual_probe',
+      nextStep:status==='project_disabled'?'项目目录已停用此服务。请先检查项目规则。':
+        status==='server_changed'?'已保存的规则对应其他配置。核对服务后重新保存规则。':
+        isolated?'此项目目录已暂时隐藏该服务。请单独「检测目录」，成功后会恢复可见。'+d.nextStep:d.nextStep}
+    return result
+  })
+  let remaining=total
+  const schedule=[]
+  for(const server of servers.filter(s=>s.action==='manual_probe').sort((x,y)=>y.consecutiveFailures-x.consecutiveFailures||x.probeLimitMs-y.probeLimitMs)){
+    if(server.probeLimitMs>remaining){server.action='deferred';continue}
+    schedule.push({server:server.server,probeLimitMs:server.probeLimitMs})
+    remaining-=server.probeLimitMs
+  }
+  return {externalStatus:view.externalStatus,omitted:view.omitted??0,
+    ...(view.scope?{scope:view.scope,project:view.project}:{}),
+    budgetMs:total,allocatedMs:total-remaining,schedule,servers,autoRetry:false,hostChanged:false,
+    note:'仅规划原生目录检测的等待上限，不含进程启动开销。请在 MCP 管理中逐个检测。写入状态未知时请先核对结果。'}
+}
+function inventory({rows,externalStatus,omitted,scope,project},a) {
   const chosen=a.server==null?rows:[select(rows,a.server)]
   const all=new Map()
   for(const r of rows) for(const name of r.names) all.set(name,(all.get(name)||0)+1)
   const tools=chosen.flatMap(({server,names})=>names.map(name=>({server,name,collision:all.get(name)>1})))
   const offset=Number.isSafeInteger(a.offset)&&a.offset>=0?a.offset:0
   const limit=Number.isInteger(a.limit)?Math.min(100,Math.max(1,a.limit)):40
-  return {externalStatus,servers:chosen.map(summary),total:tools.length,tools:tools.slice(offset,offset+limit),
+  return {externalStatus,...(omitted?{omitted}:{}),...(scope?{scope,project}:{}),
+    servers:chosen.map(summary),total:tools.length,tools:tools.slice(offset,offset+limit),
     nextOffset:offset+limit<tools.length?offset+limit:null}
 }
 const previous=new Map()
 export async function mcpLabCall(name,a={},ctx={}) {
   if(name==='mcp_resources') {
     if(a.server!=null){
-      if(a.uri!=null||a.prompt!=null||a.project!=null)fail('External directories list metadata only')
-      return savedResources(select((await catalog(ctx)).rows,a.server),a)
+      if(a.uri!=null||a.prompt!=null)fail('External directories list metadata only')
+      const external=await scoped(await catalog(ctx),a.project)
+      const row=select(external.rows,a.server)
+      const result=savedResources(row.filter?.reason?{...row,directories:{}}:row,a)
+      return row.filter?{...result,scope:policyScope,project:a.project,filter:row.filter}:result
     }
     if(a.kind!=null||a.offset!=null||a.limit!=null)fail('Choose a server to page a saved directory')
     if(a.uri!=null&&a.prompt!=null) fail('Choose one resource or prompt')
@@ -208,15 +391,20 @@ export async function mcpLabCall(name,a={},ctx={}) {
     if(a.prompt!=null) return mcpLabRequest('prompts/get',{name:a.prompt,arguments:{project:a.project}},ctx)
     return {...await mcpLabRequest('resources/list',{},ctx),...await mcpLabRequest('resources/templates/list',{},ctx),...await mcpLabRequest('prompts/list',{},ctx)}
   }
-  const view=await catalog(ctx)
+  const raw=await catalog(ctx)
+  if(name==='mcp_policy')return policy(raw,a)
+  const view=await scoped(raw,a.project)
   if(name==='mcp_inventory') return inventory(view,a)
+  if(name==='mcp_recovery')return recovery(view,a)
   const row=select(view.rows,a.server)
   if(name==='mcp_diagnose') return diagnosis(row)
   if(name!=='mcp_refresh') fail('Unknown catalog tool')
-  if(!['declared','snapshot'].includes(row.state)) return {...summary(row),refreshed:false}
-  const before=previous.get(row.server),after=new Set(row.names)
-  if(!before && previous.size>=34) previous.delete(previous.keys().next().value)
-  previous.set(row.server,after)
+  if(row.filter?.reason||!['declared','snapshot'].includes(row.state)) return {...summary(row),refreshed:false}
+  const project=a.project===undefined?null:projectKey(a.project)
+  const cacheKey=hash([project,identity(select(raw.rows,row.server)),row.filter?.revision])
+  const before=previous.get(cacheKey),after=new Set(row.names)
+  if(!before && previous.size>=68) previous.delete(previous.keys().next().value)
+  previous.set(cacheKey,after)
   const added=before?row.names.filter(k=>!before.has(k)):[], removed=before?[...before].filter(k=>!after.has(k)):[]
   return {...summary(row),refreshed:true,compared:!!before,addedCount:added.length,removedCount:removed.length,
     added:added.slice(0,40),removed:removed.slice(0,40),digest:createHash('sha256').update(JSON.stringify(row.names)).digest('hex')}
@@ -233,7 +421,7 @@ export async function mcpLabRequest(method,params={},ctx={}) {
   if(method==='prompts/get') {
     const description=promptText.get(params.name)||fail('Unknown prompt')
     const project=params.arguments?.project??''
-    if(typeof project!=='string'||!/^[-\p{L}\p{N}_. ]{0,64}$/u.test(project)) fail('Invalid project label')
+    if(typeof project!=='string'||!/^[-\p{L}\p{N}_. ]{0,96}$/u.test(project)) fail('Invalid project label')
     return {description,messages:[{role:'user',content:{type:'text',text:(project?'项目「'+project+'」\n':'')+description+'仅作只读分析，不上传原始文件。'}}]}
   }
   if(method==='resources/templates/list') return {resourceTemplates:[{uriTemplate:'dsh://mcp/tools/{server}/{name}',name:'内置工具参数',mimeType:jsonMime}]}

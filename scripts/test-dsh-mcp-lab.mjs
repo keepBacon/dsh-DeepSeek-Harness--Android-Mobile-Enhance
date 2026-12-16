@@ -341,3 +341,144 @@ test('saved timeout settings configure the Host, retaining default deadlines for
   assert.match(kt,/section\?\.remove\("names"\)/)
   assert.match(kt,/\.put\("directories", directories\)/)
 })
+
+async function projectFixture(t) {
+  const dir=await mkdtemp(join(tmpdir(),'dsh-mcp-project-'))
+  const old={HOME:process.env.HOME,DSH_MCP_LAB:process.env.DSH_MCP_LAB}
+  process.env.HOME=dir
+  process.env.DSH_MCP_LAB=dir
+  t.after(async()=>{
+    for(const [name,value] of Object.entries(old)){
+      if(value==null)delete process.env[name]
+      else process.env[name]=value
+    }
+    await rm(dir,{recursive:true,force:true})
+  })
+  const a={name:'alpha',transport:'stdio',id:'a'.repeat(32),revision:'b'.repeat(64),enabled:true,url:privateValue}
+  const b={name:'beta',transport:'streamable-http',id:'b'.repeat(32),revision:'a'.repeat(64),enabled:true,startupTimeoutMs:2000}
+  const disabled={...a,name:'off',enabled:false,id:'c'.repeat(32)}
+  const roster=async(extra=[])=>writeFile(join(dir,'servers.json'),JSON.stringify({schema:1,servers:[a,b,disabled,...extra]}))
+  async function report(s,names,failures=0){
+    const first={stage:'complete',ok:true,at:10,features:['prompts','tools'],optional:{prompts:{ok:true}}}
+    const history=[first,...Array.from({length:failures},(_,i)=>({stage:'initialize',at:11+i,ok:false,reason:'timeout',message:privateValue}))]
+    const doc={revision:s.revision,history,success:{at:10,names},latest:history.at(-1),directories:{prompts:{names:['android'],at:10}}}
+    await writeFile(join(dir,s.id+'.json'),JSON.stringify(doc))
+  }
+  await roster()
+  await report(a,['small','large','edit','mcp_inventory'])
+  await report(b,['small'])
+  const call=(tool,args)=>mcpLabCall('mcp_'+tool,args,ctx)
+  return {a,b,roster,report,call,dir}
+}
+
+test('project policy previews, persists, isolates projects and leaves Host settings untouched',async t=>{
+  const {dir,call,a,report,roster}=await projectFixture(t)
+  const names=result=>result.tools.map(item=>item.name)
+  const original=await readFile(join(dir,'servers.json'),'utf8')
+  const args={server:a.name,project:'安卓 甲'}
+  const other={...args,project:'安卓 乙'}
+  const proposal={...args,action:'preview',allow:['small','edit'],deny:['edit'],tool:'edit'}
+  const preview=await call('policy',proposal)
+  assert.equal(preview.visible,false)
+  assert.equal(preview.toolReason,'explicit_deny')
+  assert.deepEqual(preview.examples,['small'])
+  assert.equal(preview.hostChanged,false)
+  assert.equal((await call('inventory',args)).total,4)
+  const save={...proposal,action:'save',ifRevision:preview.revision}
+  const changed=await call('policy',save)
+  assert.notEqual(preview.revision,changed.revision)
+  assert.equal((await call('policy',{...args,tool:'large'})).toolReason,'outside_allow_list')
+  assert.deepEqual(names(await call('inventory',args)),['small'])
+  assert((await call('inventory',args)).tools[0].collision)
+  assert.equal((await call('inventory',other)).total,4)
+  assert.equal((await call('inventory',{server:a.name})).total,4)
+  assert.equal((await call('refresh',args)).compared,false)
+  assert.equal((await call('refresh',other)).compared,false)
+  await report(a,['large','edit','mcp_inventory','extra'])
+  const delta=await call('refresh',args)
+  assert.deepEqual(delta.added,[])
+  assert.deepEqual(delta.removed,['small'])
+  assert.deepEqual((await call('refresh',other)).added,['extra'])
+  await assert.rejects(call('policy',save),/revision/)
+  const reloaded=await import('./dsh-mcp-lab.mjs?newSession')
+  assert.equal((await reloaded.mcpLabCall('mcp_policy',args,ctx)).revision,changed.revision)
+  const off=await call('policy',{...args,enabled:false,action:'save',ifRevision:changed.revision})
+  assert.equal(off.reason,'project_disabled')
+  assert.equal((await call('resources',args)).total,0)
+  assert.equal((await call('resources',other)).total,1)
+  assert.equal((await call('refresh',args)).refreshed,false)
+  assert.equal((await call('recovery',args)).servers[0].action,'check_settings')
+  assert.equal(await readFile(join(dir,'servers.json'),'utf8'),original)
+  await call('policy',{...args,action:'reset',ifRevision:off.revision})
+  assert.equal((await call('inventory',args)).total,4)
+  const active=await call('policy',{...save,ifRevision:(await call('policy',args)).revision})
+  a.revision='c'.repeat(64)
+  await roster()
+  await report(a,['small'])
+  assert.equal((await call('policy',args)).reason,'server_changed')
+  assert.equal((await call('inventory',args)).total,0)
+  await assert.rejects(call('policy',{...args,action:'reset',ifRevision:active.revision}),/revision/)
+  const disabled=await call('policy',{...args,server:'off',enabled:true,action:'preview'})
+  assert.equal(disabled.reason,'server_disabled')
+  assert.equal(disabled.visibleCount,0)
+  a.name='replaced'
+  await roster()
+  assert.deepEqual((await call('policy',{project:args.project})).filters,[{server:args.server,present:false}])
+  const missing=await call('policy',args)
+  assert.equal(missing.state,'not_configured')
+  await call('policy',{...args,action:'reset',ifRevision:missing.revision})
+  assert.deepEqual((await call('policy',{project:args.project})).filters,[])
+})
+
+test('recovery budgets are per server, scoped failure isolation resets after a successful probe',async t=>{
+  const {call,a,b,report,roster}=await projectFixture(t)
+  await roster([null,{...b,name:'mobile_tools',id:'d'.repeat(32)}])
+  await report(a,['cached'],3)
+  await report(b,['small'],2)
+  const project='Example'
+  const inventory=await call('inventory',{project})
+  assert.equal(inventory.omitted,2)
+  assert.equal(inventory.externalStatus,'partial')
+  assert.equal(inventory.servers.find(x=>x.server==='alpha').filter.reason,'isolated')
+  assert(!inventory.tools.some(t=>t.name==='cached'))
+  assert((await call('inventory',{})).tools.some(t=>t.name==='cached'))
+  assert.equal((await call('resources',{project,server:'alpha'})).total,0)
+  const proposal=await call('recovery',{project,budgetMs:5000})
+  assert.equal(proposal.autoRetry,false)
+  assert.equal(proposal.hostChanged,false)
+  assert.deepEqual(proposal.schedule,[{server:'beta',probeLimitMs:2000}])
+  assert.equal(proposal.allocatedMs,2000)
+  assert.equal(proposal.servers[0].action,'deferred')
+  assert(proposal.servers[0].isolated)
+  assert.equal(proposal.servers[0].consecutiveFailures,3)
+  assert(!JSON.stringify(proposal).includes(privateValue))
+  const all=await call('recovery',{project})
+  assert.equal(all.allocatedMs,11000)
+  await report(a,['back'])
+  assert.equal((await call('inventory',{project,server:a.name})).tools[0].name,'back')
+  assert.equal((await call('recovery',{project,server:a.name})).servers[0].action,'no_action')
+  const args={project,server:'beta'}
+  await call('policy',{...args,action:'save',isolateAfter:2,ifRevision:(await call('policy',args)).revision})
+  assert.equal((await call('inventory',args)).total,0)
+  assert.equal((await call('inventory',{...args,project:'Example 2'})).total,1)
+  await assert.rejects(call('recovery',{project,budgetMs:500}),/Invalid/)
+  await assert.rejects(call('recovery',{server:'mobile_tools'}),/configured Android/)
+})
+
+test('invalid rules and untrusted project storage never silently reveal an unfiltered catalog',async t=>{
+  const {call,dir}=await projectFixture(t)
+  const args={project:'A',server:'mobile_tools'}
+  for(const input of [{allow:'x'},{allow:[{}]},{deny:['x/invalid']},{enabled:1},{isolateAfter:9},{project:' '},{project:'A\n'}]){
+    await assert.rejects(call('policy',{...args,action:'preview',...input}),/Invalid/)
+  }
+  const current=await call('policy',args)
+  const changed=await call('policy',{...args,action:'save',allow:[],ifRevision:current.revision})
+  assert.equal(changed.visibleCount,0)
+  assert.equal((await call('inventory',args)).total,0)
+  const file=join(dir,'.dsh-android-lab','mcp-catalog-v1.sqlite')
+  await rm(file)
+  await symlink(join(dir,'servers.json'),file)
+  await assert.rejects(call('inventory',args),/storage unavailable/)
+  await assert.rejects(call('policy',{...args,action:'reset',ifRevision:changed.revision}),/storage unavailable/)
+  assert((await call('inventory',{server:'mobile_tools'})).total>0)
+})

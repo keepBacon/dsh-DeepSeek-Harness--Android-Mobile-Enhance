@@ -1,6 +1,6 @@
 # DSH 安卓分析工作台
 
-适用基线为 GitHub ARM64 的 DSH 0.2.2-rc.5 运行时。升级时需同时更新 Android 壳和内置 Node 脚本。分析工作台分两批增加 44 个工具定义。完整目录共 256 项，包含 mobile_tools 的 204 项和 basic_tools 的 52 项。精简模式下，20 个只读分析工具由 tool_route 代理，目录中不再逐项列出。数量不代表设备拥有所有可选组件。
+适用基线为 GitHub ARM64 的 DSH 0.2.2-rc.5 运行时。升级时需同时更新 Android 壳和内置 Node 脚本。版本码 48 的完整目录共 276 项，包含 mobile_tools 的 224 项和 basic_tools 的 52 项。原方案的 64 个名称均已登记，其中 runtime_doctor 为复用入口，另增 mcp_schema_budget。精简目录共 256 项。精简模式下，20 个只读分析工具由 tool_route 代理，目录中不再逐项列出。数量不代表设备拥有所有可选组件。
 
 ## 从两版 APK 开始
 
@@ -49,7 +49,22 @@ timestampMs,device,build,scenario,launchType,firstFrameMs,readyMs,frameMs,refres
 
 project_checkpoint 可用 save 保存摘要和后续步骤，list 列出记录，preview 检查引用的记忆是否已变化，forget 删除记录。预览不会还原文件或执行步骤。context_guard 是摘要检查工具，需要显式调用。它不自动重写会话或重试压缩。
 
-build_triage 接收本地编译日志。regression_lab 接收两份测试结果数组，每项包含 name 和 pass、fail 或 skip 状态的 status。transfer_plan 只对比两份相对路径、SHA-256、字节数清单，字段为 path、sha256、bytes。release_stage 核验本地制品和 version、sha256、bytes 清单。这一批不执行远程构建、上传或发布。
+build_triage 接收本地编译日志。regression_lab 接收两份测试结果数组，每项包含 name 和 pass、fail 或 skip 状态的 status。transfer_plan 只对比两份相对路径、SHA-256、字节数清单，字段为 path、sha256、bytes。release_stage 核验本地制品和 version、sha256、bytes 清单。这两个工具只做预演，远端工作流由 remote_build 独立管理。
+
+## 设备复测与重算
+
+- 「设备实验室」中可使用 Shizuku 选择 10、30、60 秒整机压力采样，可提前结束保留读数，或停止丢弃。保持页面在前台。使用「将已完成的采样保存为工作区 CSV」后，可在工作台「指标趋势」选择 memAvailableKiB、cpuSome10 等指标。device_capture 接收 path 和可选的 otherPath。省略 path 只检查主动分享的最后一组读数。shizuku_session 返回授权状态与下一步建议。系统 Perfetto 录制需另行完成。
+- 「启动单次复测（点击一次）」只针对本页自测按钮。检查唯一控件和稳定计数，点击一次，再检查计数是否只增加一次、是否稳定 300 毫秒。可以随时停止。设备保持前台、按钮完全可见且服务连接不变时才会执行。画面对比仅用按钮自身绘制的像素，不抓取整个窗口。点选「将本次复测结果提供给 MCP」，一分钟内返回 DSH，ui_snapshot、ui_query、ui_action、ui_visual、ui_scenario 可分别检查几何信息、尺寸断言、点击回调、变化占比和每一步时限。这些入口只读报告，不能远程操控设备。
+- analysis_book 使用 project 隔离分析。以 action=record、preset=frame_lab 和 path 保存输入指纹及汇总，再用 action=replay、id 和 path 重算。支持 list、inspect、forget，项目内上限 32 份。可选 python_trend 预设还需要 Python 3 和 metric。
+- audio_notes 使用 timeline 读取 SRT 或 VTT，按 offsetMs 和 durationMs 列出区间。includeText 默认关闭，export 导出带时间码的 TXT。extract 需 FFmpeg，transcribe 还需可用的 whisper-cli 和本机模型，未捆绑语音模型。默认处理开头 60 秒，最长 120 秒。
+
+## 项目变更、维护和远程任务
+
+- code_review_map 从 root 下明确选择 files，可附加 apkPath 和 AGP 的 metadataPath。change_set 先 preview，检查预期哈希和每组具体改动。应用后可 verify 或 rollback。planId 限本进程 15 分钟，遇到外部修改会拒绝覆盖。
+- tool_author 使用 example、validate、publish、run 管理 local_ 开头的声明式数据转换，支持按版本启停。仅处理规定类型和固定操作。
+- storage_guard 接收 ZIP 或 APK 路径或预估解压字节数。pack_manager 在本地校验 JSON 字典的 SHA-256，stage 后可以按当前版本确认 activate 或 rollback。repair_plan 可预览、备份、修复和撤销字典槽位。extension_lab 检查声明的顺序和重复注册，可模拟停用组合。以上工具不安装可执行插件，不改写用户配置。
+- mcp_policy 以 project 和 server 预览项目目录的允许、拒绝及隔离规则。保存时附带 ifRevision，显式拒绝优先。在 mcp_inventory、mcp_refresh、mcp_resources 或 mcp_recovery 中传入同一 project 后生效。它只控制目录可见性，不改变 Host 的调用权限。mcp_recovery 给出独立探测顺序和时间预算，实际重连由用户在 Android 设置里操作。
+- remote_profile 使用已授权的 gh 注册并核验有写入权限的 GitHub 仓库，固定仓库数字 ID。remote_build 支持查看 Android 工作流、任务状态、分段日志诊断和制品摘要。verify 对比已下载的 Actions ZIP。离线可提供 evidencePath。构建和取消先出预览，用户明确同意后才能使用 60 秒内的一次性 confirm。构建限本开发分支，不发布 Release。未实现通用 SSH 远端执行或自动部署。
 
 ## 验证
 
@@ -64,6 +79,7 @@ node scripts/test-dsh-lab-memory.mjs
 node scripts/test-dsh-lab-tasks.mjs
 node scripts/test-dsh-apk-lab.mjs
 node scripts/test-dsh-trace-lab.mjs
+for name in device evidence maintenance remote review; do node "scripts/test-dsh-$name-lab.mjs" || exit 1; done
 node scripts/test-dsh-mcp-lab.mjs
 node scripts/test-dsh-lab-integration.mjs
 bash scripts/check-remaining-fixes.sh
