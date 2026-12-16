@@ -23,7 +23,7 @@ import { traceLabTools, traceLabCall } from './dsh-trace-lab.mjs'
 import { mcpLabTools, mcpLabCall, mcpLabRequest } from './dsh-mcp-lab.mjs'
 import { browserTools, browserCall } from './dsh-lab-browser.mjs'
 import { projectTools, projectCall } from './dsh-lab-project.mjs'
-import { coreTools, coreCall, boundedAnalysis, nativeRequest, readStatus } from './dsh-lab-core.mjs'
+import { coreTools, coreCall, analysisQueue, boundedAnalysis, nativeRequest, readStatus } from './dsh-lab-core.mjs'
 import { readWebPage, readPageTool } from './dsh-web-page-reader.mjs'
 import { createRequire } from 'node:module'
 import { dirname, resolve, basename } from 'node:path'
@@ -421,19 +421,17 @@ async function basicDefinitions(){
  }
  return basicPromise
 }
-let compact=false,analysisBusy=false
-function labContext(basicTools=[]){
- return {tools,basicTools,compact,routable,call,runProcess,checkedPath,apkInspect:path=>call('apk_inspect',{path})}
+let compact=false
+const enqueueAnalysis=analysisQueue()
+function labContext(basicTools=[],signal){
+ return {tools,basicTools,compact,routable,call:(name,args)=>call(name,args,signal),runProcess,checkedPath,apkInspect:path=>call('apk_inspect',{path})}
 }
-async function call(name,a={}){
+async function call(name,a={},signal){
  if(routable.has(name)){
-  if(analysisBusy)throw Error('Another analysis is active. Retry when it completes.')
-  analysisBusy=true
-  try{
-   return await (apkLabTools.some(t=>t.name===name)?apkLabCall:traceLabCall)(name,a,labContext())
-  }finally{analysisBusy=false}
+  const handler=apkLabTools.some(t=>t.name===name)?apkLabCall:traceLabCall
+  return enqueueAnalysis(()=>handler(name,a,labContext()),signal)
  }
- if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route'].includes(name)?await basicDefinitions():[]))
+ if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route'].includes(name)?await basicDefinitions():[],signal))
  if(mcpLabTools.some(t=>t.name===name))return mcpLabCall(name,a,labContext(await basicDefinitions()))
  if(projectTools.some(t=>t.name===name))return projectCall(name,a,labContext())
  if(browserTools.some(t=>t.name===name))return browserCall(name,a)
@@ -924,13 +922,13 @@ async function call(name,a={}){
  }
 }
 
-async function dispatchToolCall(params){
+async function dispatchToolCall(params,signal){
  const name=params?.name
  if(typeof name!=='string'||!name.trim())return{content:[{type:'text',text:'Invalid MCP tool name'}],isError:true,structuredContent:{error:'Invalid MCP tool name'}}
  const args=params?.arguments===undefined?{}:params.arguments
  if(!args||typeof args!=='object'||Array.isArray(args))return{content:[{type:'text',text:'MCP tool arguments must be a JSON object'}],isError:true,structuredContent:{error:'MCP tool arguments must be a JSON object'}}
  try{
-  const raw=await call(name,args)
+  const raw=await call(name,args,signal)
   const value=labNames.has(name)&&name!=='artifact_page'?await boundedAnalysis(raw):raw
   const serialized=JSON.stringify(value,null,2)
   return{content:[{type:'text',text:serialized===undefined?'null':serialized}],structuredContent:value===undefined?null:value}
@@ -991,9 +989,9 @@ export async function registerMobileHandlers(server,t,useCompact=false){
  compact=useCompact
  const exposed=compact?tools.filter(item=>!routable.has(item.name)):tools
  server.setRequestHandler(t.ListToolsRequestSchema,async()=>({tools:exposed}))
- server.setRequestHandler(t.CallToolRequestSchema,async req=>{
+ server.setRequestHandler(t.CallToolRequestSchema,async (req,extra)=>{
   if(compact&&routable.has(req.params?.name))return {isError:true,content:[{type:'text',text:'Use tool_route in compact mode.'}]}
-  return dispatchToolCall(req.params)
+  return dispatchToolCall(req.params,extra?.signal)
  })
  for(const [schema,method] of [
   [t.ListResourcesRequestSchema,'resources/list'],[t.ReadResourceRequestSchema,'resources/read'],

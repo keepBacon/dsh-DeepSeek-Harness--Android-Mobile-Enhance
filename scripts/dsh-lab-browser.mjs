@@ -15,7 +15,7 @@ function installed(){
  const prefix=process.env.TERMUX__PREFIX||process.env.PREFIX
  if(!prefix)return null
  // No imports from cwd, project files, NODE_PATH or downloaded page contents.
- for(const root of ['lib/dsh-browser','lib/node_modules/@deepseek-ai/dsh']){
+ for(const root of ['lib/dsh-browser','lib/dsh-dev-tools','lib/node_modules/@deepseek-ai/dsh']){
   const req=createRequire(join(prefix,root,'package.json'))
   const dir=join(prefix,root,'node_modules/playwright-core')
   try{

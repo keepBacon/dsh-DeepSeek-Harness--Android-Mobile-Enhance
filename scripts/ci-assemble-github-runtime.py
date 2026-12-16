@@ -22,7 +22,7 @@ import time
 import tarfile
 import tempfile
 from ci_fix_web_fetch_limits import patch as patch_web_fetch_limits
-from ci_modsearch_recovery import stage_modsearch
+from ci_modsearch_recovery import stage_modsearch, extract_npm
 from ci_termux_abi import apt_abi_packages, should_replace_native, overlay_one, validate_apt_abi, NATIVE_TOOL_PACKAGES
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -504,6 +504,31 @@ def overlay_sources(stage, source):
             raise ValueError("existing non-symlink wrapper " + command)
         os.symlink("../termux-wrapper", alias)
 
+def install_browser_client(stage, workspace):
+    """Install only the JS Playwright client, never host binaries or browser caches."""
+    name, version = "playwright-core", "1.62.0"
+    packed = subprocess.run(
+        ["npm", "pack", f"{name}@{version}", "--ignore-scripts",
+         "--pack-destination", str(workspace), "--json"],
+        check=True, stdout=subprocess.PIPE, text=True, timeout=120)
+    records = json.loads(packed.stdout)
+    if (len(records) != 1 or records[0].get("name") != name or
+            records[0].get("version") != version or
+            records[0].get("filename") != f"{name}-{version}.tgz"):
+        raise ValueError("unexpected Playwright client metadata")
+    tarball = workspace / records[0]["filename"]
+    digest = base64.b64encode(hashlib.sha512(tarball.read_bytes()).digest()).decode()
+    if records[0].get("integrity") != "sha512-" + digest:
+        raise ValueError("Playwright client checksum mismatch")
+    target = stage / "usr/lib/dsh-browser/node_modules/playwright-core"
+    if any(p.is_symlink() for p in (target, *target.parents) if p.is_relative_to(stage)):
+        raise ValueError("unexpected Playwright client target")
+    extract_npm(tarball, target, name, version)
+    subprocess.run(["node", "-e",
+        "if(require(process.argv[1]).chromium.name()!=='chromium') process.exit(1)",
+        str(target.resolve())], check=True, timeout=15)
+
+
 def install_typescript(stage, workspace):
     archive = workspace / "typescript.tgz"
     # This pure-JavaScript dependency is required by the user's Code Engine AST.
@@ -647,6 +672,7 @@ def main():
                              "DSH_COMPAT_ONLY_PACKAGES": "@deepseek-ai/dsh-terminal-bash,@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-bash-local,@deepseek-ai/dsh-subprocess-local,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-session-persistence-jsonl,@deepseek-ai/dsh-fs-local,@deepseek-ai/dsh-attachment-local,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex"})
         patch_web_fetch_limits(stage)
         stage_modsearch(stage, workspace)
+        install_browser_client(stage, workspace)
         install_typescript(stage, workspace)
         pyright_audit = install_pyright(stage, workspace)
         install_luau_analysis_runtime(stage, workspace)

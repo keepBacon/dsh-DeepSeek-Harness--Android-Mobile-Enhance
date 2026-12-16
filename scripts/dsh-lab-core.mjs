@@ -5,6 +5,48 @@ import { join, resolve, sep, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { constants } from 'node:fs'
 
+// A three-agent batch can share a toolbox. Keep one large input in memory at
+// a time, with two cancellable waiters. Never start work after its wait expires.
+export function analysisQueue(waitMs=15000){
+ const pending=[]
+ let active=false
+ function release(){
+  active=false
+  pending.shift()?.start()
+ }
+ return function enqueue(run,signal){
+  return new Promise((resolveTask,reject)=>{
+   if(signal?.aborted)return reject(Error('Analysis cancelled'))
+   if(active&&pending.length>=2)return reject(Error('Analysis queue full. Retry after the current batch.'))
+   let timer
+   function detach(){
+    clearTimeout(timer)
+    signal?.removeEventListener('abort',abort)
+   }
+   function remove(reason){
+    const i=pending.indexOf(entry)
+    if(i<0)return
+    pending.splice(i,1)
+    detach()
+    reject(Error(reason))
+   }
+   function abort(){remove('Queued analysis cancelled')}
+   const entry={start(){
+    detach()
+    active=true
+    Promise.resolve().then(()=>{
+     if(signal?.aborted)throw Error('Analysis cancelled')
+     return run()
+    }).finally(release).then(resolveTask,reject)
+   }}
+   if(!active)return entry.start()
+   pending.push(entry)
+   timer=setTimeout(()=>remove('Analysis queue wait expired. Retry this task.'),waitMs)
+   signal?.addEventListener('abort',abort,{once:true})
+  })
+ }
+}
+
 export const labHome=()=>join(homedir(),'.dsh-android-lab')
 export async function privateDir(dir=labHome()) {
  if(![labHome(),join(labHome(),'pages')].includes(dir))throw Error('invalid private directory')

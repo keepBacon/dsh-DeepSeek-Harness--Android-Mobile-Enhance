@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { mobileToolCall as call,mobileDispatchToolCall as dispatch,registerMobileHandlers } from './dsh-mobile-toolbox-mcp.mjs'
 import { browserCall,browserTarget } from './dsh-lab-browser.mjs'
-import { boundedAnalysis,privateDir,nativeRequest,labHome } from './dsh-lab-core.mjs'
+import { analysisQueue,boundedAnalysis,privateDir,nativeRequest,labHome } from './dsh-lab-core.mjs'
 import { basicTools } from './dsh-basic-toolbox-mcp.mjs'
 
 const old=process.env.HOME
@@ -46,6 +46,27 @@ try{
  const routed=await wire('CallTool',{name:'tool_route',arguments:{name:'frame_lab',arguments:{path}}})
  assert.deepEqual(routed.structuredContent,await call('frame_lab',{path}))
  assert.ok(routed.structuredContent.groups.length)
+ const batch=await Promise.all(['frame_lab','metrics_table','app_profile'].map(name=>call(name,{path})))
+ assert.ok(batch.every(item=>item.groups.length))
+ const queue=analysisQueue(50),controller=new AbortController()
+ const order=[]
+ let done
+ const hold=queue(()=>new Promise(resolve=>{done=resolve}))
+ const cancelled=queue(()=>order.push(0),controller.signal)
+ const last=queue(()=>order.push(1))
+ await assert.rejects(queue(()=>order.push(2)),/queue full/)
+ controller.abort()
+ await assert.rejects(cancelled,/cancelled/)
+ done()
+ await Promise.all([hold,last])
+ assert.deepEqual(order,[1])
+ const queueShort=analysisQueue(2)
+ const delayed=queueShort(()=>new Promise(resolve=>setTimeout(resolve,20)))
+ await assert.rejects(queueShort(()=>order.push(4)),/wait expired/)
+ await delayed
+ await assert.rejects(queueShort(()=>{throw Error('mock failure')}),/mock failure/)
+ await queueShort(()=>order.push(3))
+ assert.deepEqual(order,[1,3])
  const payload={text:'取回完整结果 🧩 '.repeat(9000)}
  const result=await boundedAnalysis(payload)
  assert.equal(result.paged,true)

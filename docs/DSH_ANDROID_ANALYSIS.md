@@ -34,13 +34,13 @@ timestampMs,device,build,scenario,launchType,firstFrameMs,readyMs,frameMs,refres
 - mobile_tools 本身通过 stdio 提供工具、资源目录、内置工具参数模板和中文提示模板。没有默认在手机上开放网络监听端口。
 - 在应用设置开启按需加载，重启引擎后用 catalog_search 搜索「反编译」等意图。先传工具名给 tool_route 取参数，再附上 arguments 执行只读分析。写入类工具不能通过此入口执行。
 - 对较长的分析结果，按 artifact_page 给出的 nextCursor 继续读取。结果引用仅在当前服务会话内有效，保留时限一小时。可用 discard 提前释放。
-- [专业子任务及并行参数](DSH_ANDROID_SUBAGENT_PARALLEL.md)适用于 0.2.2 的子任务补丁。单次可以请求最多三个任务，并发仍受 Host 限制。
+- [专业子任务及并行参数](DSH_ANDROID_SUBAGENT_PARALLEL.md)适用于 0.2.2 的子任务补丁。同一 MCP 服务按顺序处理大文件分析，可同时接受一个执行中任务和两个排队请求。排队超过 15 秒将返回超时，取消排队不会读取文件。单次可以请求最多三个任务，并发仍受 Host 限制。
 
 ## 浏览器与项目工具
 
 在应用设置选择关闭、本机或云端。只有手动选择的模式生效。网站填写 HTTPS 源站。远端仅接受自有 Playwright 服务的 wss 地址，使用与客户端匹配的主次版本。云端会收到请求的网页地址。只用独立临时上下文读取批准的网站，不转移手机浏览器的个人状态。组件不可用时保持现有设置。
 
-playwright-core 是可选运行时依赖。解析位置为内置前缀下的 lib/dsh-browser/node_modules/playwright-core 或 DSH 同目录的 node_modules/playwright-core。本机还需要能正常启动并具备沙箱的 Chromium。browser_preflight 默认只检查组件，传入 launch 为 true 才实际尝试启动或连接。browser_read、browser_flow、browser_test 分别返回渲染结果、指定文字的等待结果和多视口横向溢出数据。
+新版完整构建包含 playwright-core 1.62.0 客户端，不附带桌面浏览器二进制文件。解析位置为内置前缀下的 lib/dsh-browser、lib/dsh-dev-tools 或 DSH 同目录下的 node_modules/playwright-core。本机还需要能正常启动并具备沙箱的 Chromium。browser_preflight 默认只检查组件，传入 launch 为 true 才实际尝试启动或连接。browser_read、browser_flow、browser_test 分别返回渲染结果、指定文字的等待结果和多视口横向溢出数据。
 
 项目记忆由 memory_store 显式保存，提供 project、key、text、source。各工作区使用不同的 project。memory_recall 支持文字查询与同模型、同维度的可选向量，当前需传入向量。context_guard 是摘要检查工具，需要显式调用。它不自动重写会话或重试压缩。
 

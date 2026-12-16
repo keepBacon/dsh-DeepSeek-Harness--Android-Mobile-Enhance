@@ -271,6 +271,20 @@ jobs:
           node scripts/test-dsh-trace-lab.mjs
           node scripts/test-dsh-mcp-lab.mjs
           node scripts/test-dsh-lab-integration.mjs
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          PYTHONPATH=scripts python3 - "$tmp" <<'PYCLIENT'
+          import runpy, sys
+          from pathlib import Path
+          work = Path(sys.argv[1])
+          stage = runpy.run_path("scripts/ci-assemble-github-runtime.py")
+          stage["install_browser_client"](work / "stage", work)
+          PYCLIENT
+          TERMUX__PREFIX="$tmp/stage/usr" node --input-type=module - <<'JSCLIENT'
+          import { browserCall } from './scripts/dsh-lab-browser.mjs'
+          const info = await browserCall('browser_preflight')
+          if (!info.installed || info.playwright !== '1.62.0' || info.launched) throw Error('unexpected Playwright client state')
+          JSCLIENT
 
       - name: Live MCP stdio wire regression (host fixture)
         shell: bash
