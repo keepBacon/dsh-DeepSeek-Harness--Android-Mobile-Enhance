@@ -3,7 +3,8 @@ import { mkdtemp, rm, stat, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { deflateSync } from 'node:zlib'
+import { execFileSync } from 'node:child_process'
+import { deflateSync, gzipSync } from 'node:zlib'
 import { devRun } from './dsh-dev-process.mjs'
 import { traceLabTools,traceLabCall } from './dsh-trace-lab.mjs'
 
@@ -118,6 +119,127 @@ try {
  assert.deepEqual(packets.rawTimestampRanges,[{clockId:'6',min:'123',max:'123'},{clockId:'implicit',min:'128',max:'128'}])
  await assert.rejects(call('trace_case',await put('bad.perfetto-trace',Buffer.from([10,10,64,255]))),/truncated/)
  await assert.rejects(call('trace_case',await put('oversize.log',Buffer.alloc(6*1024*1024+1))),/up to 6 MiB/)
+ // Deterministic wire fixtures use actual Trace, TrackEvent, descriptor,
+ // interning, defaults, ftrace and compact scheduling field numbers.
+ function uv(value){
+  const out=[]
+  let n=BigInt(value)
+  do{out.push(Number(n&127n)|(n>127n?128:0));n>>=7n}while(n)
+  return Buffer.from(out)
+ }
+ const joinBytes=(...parts)=>Buffer.concat(parts)
+ const number=(k,v)=>joinBytes(uv(k*8),uv(v))
+ const bytes=(k,...parts)=>{
+  const value=joinBytes(...parts)
+  return joinBytes(uv(k*8+2),uv(value.length),value)
+ }
+ const text=(k,s)=>bytes(k,Buffer.from(s))
+ const packet=(...args)=>bytes(1,...args)
+ const tick=987654321000000000n
+ const seq=number(10,7)
+ const evt=(at,type,...more)=>packet(seq,number(8,tick+BigInt(at)),bytes(11,number(9,type),...more))
+ const defaults=packet(seq,number(13,1),bytes(59,number(58,6),bytes(11,number(11,9001))))
+ const descriptor=packet(seq,bytes(60,number(1,9001),text(2,'OwnMain'),bytes(4,number(1,123),number(2,124))))
+ const dict=packet(seq,bytes(12,bytes(2,number(1,1),text(2,'initializeUI'))))
+ const body=joinBytes(defaults,descriptor,dict,
+  evt(0,1,number(10,1),bytes(4,text(6,'private annotated argument'))),
+  evt(1500000,1,text(23,'child')),evt(3000000,2),evt(4100000,2),
+  evt(4800000,1,text(23,'token=credential')),evt(4800001,2))
+ const sw=(ns,prev,next)=>bytes(2,number(1,ns),bytes(4,number(2,prev),number(6,next),text(5,'hidden-thread-command')))
+ const bundle=(...content)=>packet(bytes(1,number(1,3),...content))
+ const scheduling=joinBytes(
+  bundle(sw(1000,0,124),sw(1001000,124,201)),
+  bundle(bytes(4,bytes(1,uv(4001000),uv(2000000)),bytes(3,uv(124),uv(0)))),
+  bundle(number(3,1),sw(7001000,0,124)),
+  bundle(sw(8001000,999,0)))
+ const rawTrace=joinBytes(body,scheduling)
+ const rawFile=await put('debug.pftrace',rawTrace)
+ const report=await call('trace_case',rawFile,{limit:2})
+ assert.equal(report.timeline.sliceCount,3)
+ assert.equal(report.timeline.redactedNames,1)
+ assert.deepEqual(report.entries.items.map(v=>v.name),['initializeUI','child'])
+ assert.equal(report.entries.items[0].startNs,String(tick))
+ assert.equal(report.entries.items[0].track,'0/9001')
+ assert.equal(report.entries.items[0].clock,'6')
+ assert.equal(report.entries.items[0].durationMs,4.1)
+ assert.equal(report.entries.items[1].durationMs,1.5)
+ assert.equal(report.entries.nextOffset,2)
+ assert.equal(report.timeline.tracks[0].tid,'124')
+ assert.equal(report.timeline.scheduling.switches,6)
+ assert.equal(report.timeline.scheduling.intervals,3)
+ assert.equal(report.timeline.scheduling.lostBundles,1)
+ assert.equal(report.timeline.scheduling.incomplete,1)
+ assert.equal(report.timeline.scheduling.longest.find(x=>x.tid==='124').observedMs,3)
+ assert.doesNotMatch(JSON.stringify(report),/hidden-thread-command|private annotated argument|credential/)
+ assert.equal((await call('trace_case',rawFile,{offset:2})).entries.items[0].durationMs,0.000001)
+ assert.equal((await call('trace_case',rawFile,{query:'INIT'})).entries.total,1)
+ assert.equal((await call('trace_case',rawFile,{query:'nothing'})).entries.total,0)
+ await assert.rejects(call('trace_case',rawFile,{limit:0}),/page/)
+ const wrapped=await put('trace.perfetto-trace.gz',gzipSync(packet(bytes(50,deflateSync(rawTrace)))))
+ const wrappedTrace=await call('trace_case',wrapped)
+ assert.equal(wrappedTrace.compression,'gzip')
+ assert.equal(wrappedTrace.perfetto.compressedPackets,1)
+ assert.equal(wrappedTrace.timeline.longest[0].durationMs,4.1)
+ const delta=await call('trace_compare',rawFile,{otherPath:wrapped})
+ assert.equal(delta.total,2)
+ assert(delta.comparison.every(x=>x.deltaMedianMs===0))
+ // Do not pair across a clock boundary, dropped packets or writer changes.
+ const partial=await put('loss.pftrace',joinBytes(
+  defaults,dict,evt(0,1,number(10,1)),packet(seq,number(42,1)),evt(1000,2),
+  packet(seq,number(13,2),bytes(11,number(9,1))),evt(2000,1,number(10,1)),evt(3000,2),
+  evt(5000,1,text(23,'broken')),evt(4000,2),
+  evt(6000,1,text(23,'no clock join')),packet(seq,number(8,tick+7000n),number(58,2),bytes(11,number(9,2))),
+  packet(seq,number(58,70),number(8,100),bytes(11,number(9,1))),
+  packet(number(10,8),number(8,110),bytes(11,number(9,2)))))
+ const lost=(await call('trace_case',partial)).timeline
+ assert.equal(lost.sliceCount,1)
+ assert.equal(lost.unresolvedNames,1)
+ assert.equal(lost.incompleteSequences,1)
+ assert.equal(lost.unmatchedBegins,2)
+ assert.equal(lost.unmatchedEnds,3)
+ assert.equal(lost.invalidTimes,1)
+ assert.equal(lost.unsupportedClocks,1)
+ const chrome=[
+  {pid:5,tid:7,ts:1000.125,ph:'B',name:'inflate',args:{private:'account-data'}},
+  {pid:5,tid:8,ts:2000,ph:'E'},
+  {pid:5,tid:7,ts:2000,ph:'X',name:'draw',dur:350.5},
+  {pid:5,tid:7,ts:4500.625,ph:'E'},
+  {pid:5,tid:7,ts:5000,ph:'X',name:'https://private.example',dur:300},
+  {pid:5,tid:7,ts:5200,ph:'X',name:'invalid',dur:-100},
+  {pid:5,tid:7,ts:5300,ph:'B',name:'unclosed'},
+  {pid:5,tid:7,ts:5500,ph:'i',name:'instant'},
+ ]
+ const chromeFile=await put('record.json.gz',gzipSync(JSON.stringify({traceEvents:chrome})))
+ const ch=await call('trace_case',chromeFile)
+ assert.equal(ch.timeline.sliceCount,3)
+ assert.equal(ch.timeline.longest[0].startNs,'1000125')
+ assert.equal(ch.timeline.longest[0].durationMs,3.5005)
+ assert.equal(ch.timeline.unmatchedBegins,1)
+ assert.equal(ch.timeline.unmatchedEnds,1)
+ assert.equal(ch.timeline.invalidTimes,1)
+ assert.equal(ch.timeline.ignoredEvents,1)
+ assert.doesNotMatch(JSON.stringify(ch),/account-data|private\.example/)
+ const afterTrace=await put('results.trace',JSON.stringify([{pid:1,tid:5,ts:35000,ph:'X',name:'draw',dur:1350.5}]))
+ const slower=await call('trace_compare',chromeFile,{otherPath:afterTrace})
+ assert.equal(slower.comparison[0].name,'draw')
+ assert.equal(slower.comparison[0].deltaMedianMs,1)
+ assert.equal(slower.comparison[1].status,'unmatched')
+ await assert.rejects(call('trace_compare',chromeFile,{otherPath:rawFile}),/same format/)
+ await assert.rejects(call('trace_case',await put('invalid.json','{"traceEvents": ["private')),/invalid Chrome/)
+ await assert.rejects(call('trace_case',await put('invalid2.json','{"data":1}')),/traceEvents/)
+ await assert.rejects(call('trace_case',await put('corrupt.json.gz',gzipSync('[]').subarray(0,-4))))
+ await assert.rejects(call('trace_case',await put('huge.json.gz',gzipSync(Buffer.alloc(6*1024*1024+1)))))
+ await assert.rejects(call('trace_case',await put('compact.pftrace',bundle(bytes(4,bytes(1,uv(1),uv(2)),bytes(3,uv(3)))))),/inconsistent/)
+ await assert.rejects(call('trace_case',await put('broken.pftrace',packet(bytes(11,Buffer.from([0x88]))))),/truncated/)
+ await assert.rejects(call('trace_case',await put('nest.pftrace',packet(bytes(50,deflateSync(packet(bytes(50,deflateSync(body)))))))),/compression limit/)
+ // Exercise a real Chrome JSON producer in addition to synthetic wire fixtures.
+ if(process.platform!=='android'&&process.versions.node.split('.')[0]>=22){
+  execFileSync(process.execPath,['--trace-events-enabled','--trace-event-categories','node,node.environment',
+   '--trace-event-file-pattern','runtime-trace.json','-e','Math.sqrt(10)'],{cwd:dir,timeout:8000})
+  const real=await call('trace_case',join(dir,'runtime-trace.json'))
+  assert.ok(real.timeline.sliceCount>0)
+  assert.ok(real.entries.items.every(x=>Number.isFinite(x.durationMs)&&x.durationMs>=0))
+ }
  const before=await put('before.png',png(15))
  for(let i=0;i<=4;i++){
   const after=await put('after.png',png(220,i))

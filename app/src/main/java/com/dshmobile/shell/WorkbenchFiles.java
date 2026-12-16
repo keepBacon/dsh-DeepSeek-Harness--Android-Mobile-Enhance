@@ -3,7 +3,10 @@ package com.dshmobile.shell;
 import java.io.File;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
+import java.nio.file.StandardOpenOption;
+import java.util.UUID;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -66,6 +69,35 @@ final class WorkbenchFiles {
       throw new IOException("文件不可读，请重新选择");
     }
     return path.toFile();
+  }
+
+  /** No external paths or filenames are accepted. Interrupted exports leave no finished report. */
+  static String exportSummary(File root, String summary) throws IOException {
+    if (summary.isEmpty() || summary.length() > 65536) throw new IOException("报告长度无效");
+    Path base = root.getAbsoluteFile().toPath();
+    if (base.getParent() == null || !base.equals(root.getCanonicalFile().toPath()) ||
+        !Files.isDirectory(base, LinkOption.NOFOLLOW_LINKS)) throw new IOException("工作区已变更");
+    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+    String name = "dsh-report-" + UUID.randomUUID();
+    Path pending = base.resolve("." + name + ".part");
+    Path report = base.resolve(name + ".txt");
+    byte[] bytes = summary.getBytes(StandardCharsets.UTF_8);
+    boolean created = false;
+    try {
+      try (java.io.OutputStream out = Files.newOutputStream(pending,
+          StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW)) {
+        created = true;
+        out.write(bytes);
+      }
+      if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+      if (!base.equals(root.getCanonicalFile().toPath()) || Files.isSymbolicLink(pending) ||
+          Files.size(pending) != bytes.length) throw new IOException("保存时文件发生变化");
+      Files.move(pending, report);
+      created = false;
+      return report.getFileName().toString();
+    } finally {
+      if (created && base.equals(root.getCanonicalFile().toPath())) Files.deleteIfExists(pending);
+    }
   }
 
   /** A page retains at most PAGE_SIZE entries even when a workspace has a huge build tree. */

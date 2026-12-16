@@ -36,14 +36,28 @@ export function browserTarget(config,path){
  }
  if(path===undefined)return {mode,endpoint}
  if(typeof path!=='string'||path.length>2048||!path.startsWith('/')||path.startsWith('//')||/[\x00-\x20\\]/.test(path))throw Error('use a relative /path on the selected origin')
+ if(!config.origin)throw Error('Select an HTTPS website in Android browser settings first.')
  const base=new URL(config.origin)
  const target=new URL(path,base)
  if(base.protocol!=='https:'||base.username||base.password||base.origin!==target.origin)throw Error('invalid site origin')
  return {mode,endpoint,url:target.href,origin:base.origin}
 }
 let active=false
-export async function browserCall(name,a={},adapter=installed()){
+export async function browserCall(name,a={},adapter=installed(),signal){
+ if(signal?.aborted)throw Error('Browser operation cancelled')
+ // Acquire before reading options, otherwise two simultaneous calls both pass.
  if(active)throw Error('browser busy, retry after the current task')
+ active=true
+ try{return await execute(name,a,adapter,signal)}finally{active=false}
+}
+async function closeQuietly(resource) {
+ if(!resource)return
+ let timer
+ try{
+  await Promise.race([Promise.resolve().then(()=>resource.close()),new Promise(resolve=>{timer=setTimeout(resolve,1200)})])
+ }catch{}finally{clearTimeout(timer)}
+}
+async function execute(name,a,adapter,signal){
  const cfg=await readStatus('browser.json')
  const status={mode:cfg?.mode||'off',playwright:adapter?.version??null,configuredSite:!!cfg?.origin,
   installed:!!adapter,launched:false,platform:process.platform,arch:process.arch}
@@ -53,29 +67,47 @@ export async function browserCall(name,a={},adapter=installed()){
  if(a.width!==undefined&&(!Number.isInteger(a.width)||a.width<320||a.width>1920))throw Error('invalid width')
  if(name==='browser_flow'&&(typeof a.label!=='string'||!a.label.trim()||a.label.length>100))throw Error('invalid label')
  const target=browserTarget(cfg,name==='browser_preflight'?undefined:a.path)
- let browser,context
- active=true
- try{
+ let browser,context,timeout,expired=false
+ let phase='launch'
+ const controller=new AbortController()
+ const stop=()=>controller.abort()
+ signal?.addEventListener('abort',stop,{once:true})
+ if(signal?.aborted)stop()
+ async function run(){
+  controller.signal.throwIfAborted()
+  const started=Date.now()
   browser=target.mode==='cloud'
    ?await adapter.chromium.connect(target.endpoint,{timeout:12000})
    :await adapter.chromium.launch({headless:true,chromiumSandbox:true,timeout:12000})
+  if(controller.signal.aborted){await closeQuietly(browser);throw Error('stopped')}
+  const launchMs=Date.now()-started
+  phase='context'
   context=await browser.newContext({acceptDownloads:false,serviceWorkers:'block',permissions:[]})
+  if(controller.signal.aborted){await closeQuietly(context);throw Error('stopped')}
   await context.route('**/*',route=>{
+   if(controller.signal.aborted)return route.abort()
    const req=route.request()
    if(target.origin&&['GET','HEAD'].includes(req.method())&&new URL(req.url()).origin===target.origin)return route.continue()
    return route.abort()
   })
   if(context.routeWebSocket)await context.routeWebSocket('**/*',socket=>socket.close())
+  controller.signal.throwIfAborted()
   const page=await context.newPage()
+  phase='render'
   page.setDefaultTimeout(6000)
   if(name==='browser_preflight'){
    await page.setContent('<title>DSH</title><p>Local render check</p>')
-   return {...status,launched:true,rendered:(await page.title())==='DSH',version:browser.version()}
+   return {...status,launched:true,launchMs,rendered:(await page.title())==='DSH',version:browser.version()}
   }
   const rows=[]
   for(const width of name==='browser_test'?[360,412,1280]:[a.width||412]){
+   controller.signal.throwIfAborted()
+   phase='navigation'
    await page.setViewportSize({width,height:860})
    const response=await page.goto(target.url,{waitUntil:'domcontentloaded',timeout:9000})
+   controller.signal.throwIfAborted()
+   if(new URL(page.url()).origin!==target.origin)throw Error('left selected website')
+   phase='reading'
    const turn={width,httpCode:response?.status(),title:(await page.title()).slice(0,256)}
    if(name==='browser_flow'){
     const node=page.getByText(a.label,{exact:true}).first()
@@ -91,12 +123,24 @@ export async function browserCall(name,a={},adapter=installed()){
    }
    rows.push(turn)
   }
-  return {mode:target.mode,untrustedPageData:true,rows}
+  return {mode:target.mode,launchMs,untrustedPageData:true,rows}
+ }
+ try {
+  const cancelled=new Promise((_,reject)=>{
+   const fail=()=>reject(Error('stopped'))
+   if(controller.signal.aborted)fail()
+   else controller.signal.addEventListener('abort',fail,{once:true})
+  })
+  timeout=setTimeout(()=>{expired=true;stop()},50000)
+  return await Promise.race([cancelled,run()])
  }catch{
-  throw Error('Browser operation failed in '+target.mode+' mode. Check installed browser, matching Playwright versions and site restrictions. Mode unchanged.')
+  const reason=expired?'timed out':signal?.aborted?'cancelled':'failed'
+  throw Error('Browser operation '+reason+' in '+target.mode+' mode during '+phase+'. Mode unchanged.')
  }finally{
-  try{await context?.close()}catch{}
-  try{await browser?.close()}catch{}
-  active=false
+  clearTimeout(timeout)
+  signal?.removeEventListener('abort',stop)
+  stop()
+  await closeQuietly(context)
+  await closeQuietly(browser)
  }
 }

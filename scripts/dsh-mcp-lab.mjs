@@ -21,9 +21,10 @@ function tool(name,description,properties,required=[]) {
 }
 export const mcpLabTools = [
   tool('mcp_inventory','Browse built-in and saved Android MCP tool names, collisions and independent snapshot age. No connections or execution.',{server:serverArg,offset:{type:'integer',minimum:0},limit:limitArg}),
-  tool('mcp_diagnose','Inspect the most recent user-triggered discovery, timeout stage and prior usable snapshot. This is not a live Host connection check.',{server:serverArg},['server']),
+  tool('mcp_diagnose','Inspect budgets, last eight manual probes, failures and recovery hints. Does not open a live connection.',{server:serverArg},['server']),
   tool('mcp_refresh','Re-read a saved server catalog and compare with this session’s last refresh. For fresh network or stdio discovery use 检测目录 in Android MCP settings.',{server:serverArg},['server']),
-  tool('mcp_resources','List DSH resources and prompt templates, read a local resource or preview a prompt. Never executes a prompt.',{
+  tool('mcp_resources','Browse saved resource and prompt labels for server; omit server to list or preview local DSH resources and templates. Never fetches peer contents.',{
+    server:serverArg,kind:{type:'string',enum:['resources','prompts']},offset:{type:'integer',minimum:0},limit:limitArg,
     uri:{type:'string',maxLength:256},prompt:{type:'string',enum:['apk_review','performance_review','mcp_review']},
     project:{type:'string',maxLength:64}
   }),
@@ -48,24 +49,59 @@ const reasons = ['timeout','response_limit','invalid_response','protocol','http'
 const stages = ['launch','initialize','initialized','tools/list','complete']
 const validName = n => typeof n==='string' && names.test(n)
 const ms = n => Number.isSafeInteger(n)&&n>=0?n:null
+const kinds=['resources','prompts']
+const budget=(n,max,fallback)=>Number.isInteger(n)&&n>=1000&&n<=max?n:fallback
+const validLabel=n=>typeof n==='string'&&/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(n)
+const cleanReason=r=>reasons.includes(r)?r:'transport'
+
+function optionalStatus(r){
+  const sections={}
+  for(const kind of kinds){
+    const d=r.optional?.[kind]
+    if(!d)continue
+    sections[kind]=d.ok===true?{ok:true,count:ms(d.count),hidden:ms(d.hidden),truncated:d.truncated===true,pages:ms(d.pages)}:
+      {ok:false,reason:cleanReason(d.reason)}
+  }
+  return sections
+}
+function savedDirectories(v,last){
+  const out={}
+  for(const kind of kinds){
+    const d=v.directories?.[kind]
+    if(!d||!ms(d.at)||!Array.isArray(d.names)||d.names.length>64||!d.names.every(validLabel))continue
+    const stale=!last?.ok||!last.optional[kind]?.ok||last.at!==d.at
+    out[kind]={at:d.at,stale,hidden:ms(d.hidden),truncated:d.truncated===true,names:d.names}
+  }
+  return out
+}
+
 function readReport(r) {
   if(!r || !stages.includes(r.stage) || !ms(r.at)) return null
   const ready = r.stage==='complete' && r.ok===true
-  return {at:r.at,stage:r.stage,ok:ready,reason:ready?null:reasons.includes(r.reason)?r.reason:'transport',
+  return {at:r.at,stage:r.stage,ok:ready,reason:ready?null:cleanReason(r.reason),
+    startupTimeoutMs:ms(r.startupTimeoutMs),toolCount:ms(r.toolCount),optional:optionalStatus(r),
     launchMs:ms(r.launchMs),handshakeMs:ms(r.handshakeMs),discoveryMs:ms(r.discoveryMs),elapsedMs:ms(r.elapsedMs),pages:ms(r.pages),
     protocolVersion:versions.includes(r.protocolVersion)?r.protocolVersion:null,
     features:['tools','prompts','resources'].filter(k=>Array.isArray(r.features)&&r.features.includes(k))}
 }
 async function external(dir,s) {
-  const record = {server:s.name,transport:s.transport,enabled:s.enabled===true,source:'android',names:[],lastProbe:null,catalogAt:null}
+  const record = {server:s.name,transport:s.transport,enabled:s.enabled===true,source:'android',names:[],lastProbe:null,catalogAt:null,
+    startupTimeoutMs:budget(s.startupTimeoutMs,12000,12000),toolCallTimeoutMs:budget(s.toolCallTimeoutMs,300000,60000),
+    history:[],directories:{}}
   if(!record.enabled) return {...record,state:'disabled'}
-  if(s.blocked===true) return {...record,state:'preflight_failed'}
+  const blocked=s.blocked===true
   let v
   try {v=await snapshot(dir,s.id+'.json')}
-  catch(e) {return {...record,state:e.code==='ENOENT'?'not_probed':'snapshot_error'}}
+  catch(e) {return {...record,state:blocked?'preflight_failed':e.code==='ENOENT'?'not_probed':'snapshot_error'}}
+  if(!v||typeof v!=='object')return {...record,state:'snapshot_error'}
   if(v.revision!==s.revision) return {...record,state:'configuration_changed'}
   record.lastProbe=readReport(v.latest)
   if(!record.lastProbe) return {...record,state:'snapshot_error'}
+  record.history=(Array.isArray(v.history)?v.history.slice(-8):[]).map(readReport).filter(Boolean)
+  if(record.history.at(-1)?.at!==record.lastProbe.at)record.history.push(record.lastProbe)
+  record.history=record.history.slice(-8)
+  if(blocked)return {...record,state:'preflight_failed'}
+  record.directories=savedDirectories(v,record.lastProbe)
   if(v.success!=null) {
     if(!ms(v.success.at)||!Array.isArray(v.success.names)||v.success.names.length>MAX_NAMES||!v.success.names.every(validName)) {
       return {...record,state:'snapshot_error'}
@@ -101,7 +137,51 @@ async function catalog(ctx) {
     return {rows,externalStatus:'android_snapshot'}
   } catch {return {rows:builtins(ctx),externalStatus:'unavailable'}}
 }
-const summary = ({names,...row})=>({...row,toolCount:names.length})
+const summary = ({names,history,directories,...row})=>({...row,toolCount:names.length})
+function diagnosis(row){
+  const history=row.history||[]
+  let consecutiveFailures=0
+  for(let i=history.length-1;i>=0&&!history[i].ok;i--)consecutiveFailures++
+  const failedKinds=kinds.filter(k=>row.lastProbe?.optional[k]?.ok===false)
+  const suggestions={
+    disabled:'请在 MCP 管理中启用此服务。',
+    preflight_failed:'请检查启动路径、工作目录或授权配置后再检测。',
+    snapshot_error:'本地记录不可用，请在 MCP 管理中重新检测目录。',
+    configuration_changed:'配置已变更，请重新检测目录。',
+    declared:'这是内置工具的本地声明。实际连接状态请查看 Host 诊断。',
+    unavailable:'请检查内置运行时完整性。',
+    snapshot:failedKinds.length?'工具目录已保存。部分可选目录无法读取，请查看各目录的状态。':'上次独立探测成功。需要实时结果时请重新检测目录。',
+  }
+  const recovery={
+    auth:'请在服务设置核对授权信息后再检测。',
+    timeout:'请核对服务是否就绪及启动等待上限，单次独立检测最多等待 9 秒。',
+    cursor_loop:'服务重复返回相同游标，请检查分页实现。',
+    response_limit:'服务目录或响应过大，请先缩小目录。',
+    protocol:'请核对服务支持的 MCP 协议版本和能力。',
+    launch:'请检查运行时与启动配置。',
+  }
+  const directories=Object.fromEntries(Object.entries(row.directories||{}).map(([kind,{names,...entry}])=>
+    [kind,{...entry,count:names.length}]))
+  return {...summary(row),history,consecutiveFailures,successCount:history.filter(r=>r.ok).length,failedKinds,
+    directories,liveHostVerified:false,autoRetry:false,
+    nextStep:suggestions[row.state]||recovery[row.lastProbe?.reason]||'在应用设置的 MCP 管理中选择「检测目录」。单独探测不会重启 Host。'}
+}
+function savedResources(row,a){
+  if(row.source!=='android') fail('Omit server to inspect local resources')
+  if(a.kind!=null&&!kinds.includes(a.kind))fail('Invalid directory kind')
+  const offset=Number.isSafeInteger(a.offset)&&a.offset>=0?a.offset:0
+  const limit=Number.isInteger(a.limit)?Math.min(100,Math.max(1,a.limit)):40
+  const sections=(a.kind?[a.kind]:kinds).map(kind=>{
+    const entry=row.directories[kind],latest=row.lastProbe?.optional[kind]
+    const state=entry?(entry.stale?'stale':entry.truncated?'truncated':'snapshot'):
+      latest&&!latest.ok?'failed':row.lastProbe?.ok&&!row.lastProbe.features.includes(kind)?'unsupported':'unavailable'
+    return {kind,state,reason:latest?.reason??null,at:entry?.at??null,truncated:entry?.truncated??false,
+      hidden:entry?.hidden??null,savedCount:entry?.names.length??0}
+  })
+  const labels=sections.flatMap(({kind})=>(row.directories[kind]?.names??[]).map(name=>({kind,name})))
+  return {server:row.server,state:row.state,metadataOnly:true,sections,total:labels.length,
+    labels:labels.slice(offset,offset+limit),nextOffset:offset+limit<labels.length?offset+limit:null}
+}
 function select(rows,server) {
   return rows.find(v=>v.server===server)||fail('Unknown MCP server. Check mcp_inventory and Android settings.')
 }
@@ -118,6 +198,11 @@ function inventory({rows,externalStatus},a) {
 const previous=new Map()
 export async function mcpLabCall(name,a={},ctx={}) {
   if(name==='mcp_resources') {
+    if(a.server!=null){
+      if(a.uri!=null||a.prompt!=null||a.project!=null)fail('External directories list metadata only')
+      return savedResources(select((await catalog(ctx)).rows,a.server),a)
+    }
+    if(a.kind!=null||a.offset!=null||a.limit!=null)fail('Choose a server to page a saved directory')
     if(a.uri!=null&&a.prompt!=null) fail('Choose one resource or prompt')
     if(a.uri!=null) return mcpLabRequest('resources/read',a,ctx)
     if(a.prompt!=null) return mcpLabRequest('prompts/get',{name:a.prompt,arguments:{project:a.project}},ctx)
@@ -126,8 +211,7 @@ export async function mcpLabCall(name,a={},ctx={}) {
   const view=await catalog(ctx)
   if(name==='mcp_inventory') return inventory(view,a)
   const row=select(view.rows,a.server)
-  if(name==='mcp_diagnose') return {...summary(row),liveHostVerified:false,
-    nextStep:row.source==='android'?'在设置 → 管理 MCP 中核对服务，启用后点「检测目录」。单独探测不会重启 Host。':'本地声明可读，实际连接状态请查看 Host 诊断。'}
+  if(name==='mcp_diagnose') return diagnosis(row)
   if(name!=='mcp_refresh') fail('Unknown catalog tool')
   if(!['declared','snapshot'].includes(row.state)) return {...summary(row),refreshed:false}
   const before=previous.get(row.server),after=new Set(row.names)
@@ -177,15 +261,24 @@ export async function mcpLabRequest(method,params={},ctx={}) {
 
 // Private one-shot native probe. The Android settings button sends one selected
 // server over stdin. This code is deliberately outside the MCP tool dispatcher.
-// No tools/call, prompt, resource or elicitation requests are made to the peer.
+// Only list metadata. Never call tools, load prompt content or read resource bodies.
 function stdioChannel(spec,signal) {
   const detached=process.platform!=='win32'
   const child=spawn(spec.command,spec.args,{cwd:spec.cwd,env:spec.env,stdio:['pipe','pipe','ignore'],detached,shell:false})
-  let reader=child.stdout.iterator({destroyOnReturn:false}), bytes=0, pending='', reason=''
+  let bytes=0,pending='',reason='',closed=false
+  const requests=new Map()
   child.stdout.setEncoding('utf8')
-  child.on('error',()=>{reason='launch'})
-  child.stdin.on('error',()=>{reason='disconnected'})
+  function broken(code){
+    reason ||= code
+    for(const request of requests.values())request.reject(Error(reason))
+    requests.clear()
+  }
+  child.on('error',()=>broken('launch'))
+  child.stdin.on('error',()=>broken('disconnected'))
   function close() {
+    if(closed)return
+    closed=true
+    broken('disconnected')
     child.stdin.destroy()
     child.stdout.destroy()
     if(!child.pid) return
@@ -199,27 +292,48 @@ function stdioChannel(spec,signal) {
     if(reason||child.stdin.destroyed) fail(reason||'disconnected')
     child.stdin.write(JSON.stringify(message)+'\n')
   }
-  return {
-    async ready() {try {await once(child,'spawn')} catch {fail('launch')}},
-    async post(message) {
-      send(message)
-      if(message.id==null) return
-      for(;;) {
-        const eol=pending.indexOf('\n')
-        if(eol<0) {
-          const {done,value}=await reader.next()
-          if(done) fail(reason||'disconnected')
-          bytes+=Buffer.byteLength(value)
-          if(bytes>MAX_BYTES) fail('response_limit')
-          pending+=value
-          continue
+  // Match concurrent resource and prompt replies by request ID, even when one
+  // capability replies out of order or returns its own JSON-RPC error.
+  async function pump(){
+    try{
+      for await(const value of child.stdout){
+        bytes+=Buffer.byteLength(value)
+        if(bytes>MAX_BYTES)fail('response_limit')
+        pending+=value
+        let eol
+        while((eol=pending.indexOf('\n'))>=0){
+          const line=pending.slice(0,eol)
+          pending=pending.slice(eol+1)
+          if(!line.trim())continue
+          let obj
+          try{obj=JSON.parse(line)}catch{fail('invalid_response')}
+          if(typeof obj?.method==='string'){
+            parseObject(obj,undefined,send)
+            continue
+          }
+          const request=requests.get(obj?.id)
+          if(!request)fail('invalid_response')
+          requests.delete(obj.id)
+          try{request.resolve(parseObject(obj,obj.id,send))}catch(e){request.reject(e)}
         }
-        const line=pending.slice(0,eol)
-        pending=pending.slice(eol+1)
-        if(!line.trim()) continue
-        const result=parseMessage(line,message.id,send)
-        if(result!==undefined) return result
       }
+      broken('disconnected')
+    }catch(e){
+      broken(cleanReason(e?.message))
+      close()
+    }
+  }
+  return {
+    async ready() {
+      try {await once(child,'spawn')} catch {fail('launch')}
+      void pump()
+    },
+    async post(message) {
+      if(message.id==null)return send(message)
+      return new Promise((resolve,reject)=>{
+        requests.set(message.id,{resolve,reject})
+        try{send(message)}catch(e){requests.delete(message.id);reject(e)}
+      })
     },
     async close() {signal.removeEventListener('abort',close);close()}
   }
@@ -228,6 +342,9 @@ function stdioChannel(spec,signal) {
 function parseMessage(raw,id,reply) {
   let obj
   try {obj=JSON.parse(raw)} catch {fail('invalid_response')}
+  return parseObject(obj,id,reply)
+}
+function parseObject(obj,id,reply){
   if(obj?.jsonrpc!=='2.0') fail('invalid_response')
   if(typeof obj.method==='string') {
     if(obj.id!=null) {
@@ -255,8 +372,10 @@ function httpChannel(spec,signal) {
       if(version) headers.set('mcp-protocol-version',version)
       if(session) headers.set('mcp-session-id',session)
       const response=await fetch(endpoint,{method:'POST',headers,body:JSON.stringify(message),redirect:'error',signal})
-      if(response.status===401||response.status===403) fail('auth')
-      if(!response.ok) fail('http')
+      if(!response.ok) {
+        await response.body?.cancel()
+        fail(response.status===401||response.status===403?'auth':'http')
+      }
       if(message.id==null) {
         await response.body?.cancel()
         if(response.status!==202) fail('http')
@@ -267,7 +386,10 @@ function httpChannel(spec,signal) {
         if(session&&!/^[\x21-\x7e]{1,1024}$/.test(session)) fail('protocol')
       }
       const mime=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
-      if(!response.body||!['text/event-stream','application/json'].includes(mime)) fail('invalid_response')
+      if(!response.body||!['text/event-stream','application/json'].includes(mime)) {
+        await response.body?.cancel()
+        fail('invalid_response')
+      }
       const finish=x=>{
         if(message.method==='initialize') version=x.protocolVersion
         return x
@@ -306,11 +428,46 @@ function httpChannel(spec,signal) {
   }
 }
 
+// Keep labels only. Never send upstream URI, arguments, descriptions, raw
+// response text or cursor back to the Android service.
+async function optionalDirectory(kind,request,privateName,signal) {
+  const labels=[],seen=new Set()
+  let pages=0,hidden=0,bytes=0,cursor
+  const result=truncated=>({ok:true,pages,names:labels,count:labels.length,hidden,truncated})
+  try{
+    do{
+      if(pages>=4)return result(true)
+      pages++
+      const data=await request(kind+'/list',cursor==null?{}:{cursor})
+      const rows=data[kind]
+      if(!Array.isArray(rows))fail('invalid_response')
+      for(const item of rows){
+        if(labels.length+hidden>=64)return result(true)
+        const name=item?.name
+        if(typeof name!=='string'||(kind==='resources'&&typeof item?.uri!=='string'))fail('invalid_response')
+        if(!validLabel(name)||privateName(name)){hidden++;continue}
+        bytes+=Buffer.byteLength(name)
+        if(bytes>6144)return result(true)
+        labels.push(name)
+      }
+      cursor=data.nextCursor
+      if(cursor!==undefined){
+        if(typeof cursor!=='string'||cursor.length>4096)fail('invalid_response')
+        if(seen.has(cursor))fail('cursor_loop')
+        seen.add(cursor)
+      }
+    }while(cursor!==undefined)
+    return result(false)
+  }catch(e){
+    return {ok:false,reason:signal.aborted?'timeout':cleanReason(e?.message)}
+  }
+}
+
 async function probe(spec) {
   const start=performance.now(), elapsed=()=>Math.round(performance.now()-start)
   const report={ok:false,stage:'launch',pages:0}
   const controller=new AbortController()
-  const timeout=setTimeout(()=>controller.abort(),9000)
+  const timeout=setTimeout(()=>controller.abort(),Math.min(9000,budget(spec.startupTimeoutMs,12000,12000)))
   let channel
   try {
     if(!['stdio','streamable-http'].includes(spec.transport)) fail('transport')
@@ -328,20 +485,21 @@ async function probe(spec) {
     await channel.post({jsonrpc:'2.0',method:'notifications/initialized'})
     report.handshakeMs=elapsed()-report.launchMs
     const catalog=new Set(),seen=new Set()
+    const redact=Array.isArray(spec.sensitive)?spec.sensitive.filter(x=>typeof x==='string'&&x.length>0):[]
+    if(spec.transport==='streamable-http') {
+      for(const value of new URL(spec.url).searchParams.values()) if(value.length>=4) redact.push(value)
+    }
+    const privateName=name=>redact.some(value=>name===value||(value.length>=4&&name.includes(value)))
     if(report.features.includes('tools')) {
       report.stage='tools/list'
       let cursor
-      const redact=Array.isArray(spec.sensitive)?spec.sensitive.filter(x=>typeof x==='string'&&x.length>0):[]
-      if(spec.transport==='streamable-http') {
-        for(const value of new URL(spec.url).searchParams.values()) if(value.length>=4) redact.push(value)
-      }
       do {
         if(++report.pages>16) fail('response_limit')
         const result=await request('tools/list',cursor===undefined?{}:{cursor})
         if(!Array.isArray(result.tools)||result.tools.length>MAX_NAMES) fail('invalid_response')
         for(const item of result.tools) {
           const name=item?.name
-          if(!validName(name)||catalog.has(name)||redact.some(value=>name===value||(value.length>=4&&name.includes(value)))) fail('invalid_response')
+          if(!validName(name)||catalog.has(name)||privateName(name)) fail('invalid_response')
           if(catalog.size>=MAX_NAMES) fail('response_limit')
           catalog.add(name)
         }
@@ -356,6 +514,11 @@ async function probe(spec) {
     report.names=[...catalog].sort()
     report.stage='complete'
     report.ok=true
+    const features=kinds.filter(k=>report.features.includes(k))
+    if(features.length){
+      const capabilities=await Promise.all(features.map(kind=>optionalDirectory(kind,request,privateName,controller.signal)))
+      report.optional=Object.fromEntries(features.map((k,i)=>[k,capabilities[i]]))
+    }
   } catch(e) {
     report.reason=controller.signal.aborted?'timeout':reasons.includes(e?.message)?e.message:'transport'
   } finally {

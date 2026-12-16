@@ -1062,6 +1062,18 @@ class MainActivity : ComponentActivity() {
         }.start()
       }
     })
+    wrap.addView(Button(this).apply {
+      text = "采集 DSH 前台性能"
+      setOnClickListener {
+        val workspace = currentWorkspaceRoot()
+        if (workspace == null) {
+          showSimpleMessage("前台采样", "请先打开可写工作区。")
+        } else {
+          settingsDialog?.dismiss()
+          SelfProfile.showForeground(this@MainActivity, workspace)
+        }
+      }
+    })
     AndroidLab.controls(this, engineManager.homeDir, wrap) {
       val workspace = currentWorkspaceRoot()
       if (workspace == null) {
@@ -4739,7 +4751,10 @@ class MainActivity : ComponentActivity() {
     })
 
     engineManager.listMcpServers().forEach { server ->
-      val target = if (server.transport == McpConfigManager.HTTP) server.url else server.command + " " + server.args.joinToString(" ")
+      // Endpoint queries and launch arguments can contain account-specific data.
+      val target = if (server.transport == McpConfigManager.HTTP) {
+        runCatching { Uri.parse(server.url).host }.getOrNull() ?: "HTTP"
+      } else java.io.File(server.command).name
       root.addView(TextView(this).apply {
         text = (if (server.enabled) "● " else "○ ") + server.serverName + "\n" + server.transport + " · " + target
         textSize = 13f
@@ -4780,6 +4795,11 @@ class MainActivity : ComponentActivity() {
         }
       }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
       root.addView(row)
+      root.addView(Button(this).apply {
+        text = "超时设置 · 启动 " + formatSeconds(server.startupTimeoutMs) +
+          " 秒 · 调用 " + formatSeconds(server.toolCallTimeoutMs) + " 秒"
+        setOnClickListener { showMcpTimeouts(server, dialog) }
+      })
     }
 
     root.addView(Button(this).apply {
@@ -4810,6 +4830,65 @@ class MainActivity : ComponentActivity() {
       .setPositiveButton("完成", null)
       .create()
     dialog.show()
+  }
+
+  private fun formatSeconds(ms: Int) =
+    java.math.BigDecimal.valueOf(ms.toLong(), 3).stripTrailingZeros().toPlainString()
+
+  private fun showMcpTimeouts(server: McpServerConfig, owner: android.app.AlertDialog) {
+    val pad = (20 * resources.displayMetrics.density).toInt()
+    val form = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      setPadding(pad, pad / 2, pad, 0)
+    }
+    fun field(label: String, ms: Int): android.widget.EditText {
+      form.addView(TextView(this).apply { text = label })
+      val input = android.widget.EditText(this).apply {
+        inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+        filters = arrayOf(android.text.InputFilter.LengthFilter(7))
+        setText(formatSeconds(ms))
+        setSingleLine(true)
+      }
+      form.addView(input)
+      return input
+    }
+    val start = field("启动和目录同步（1 至 12 秒）", server.startupTimeoutMs)
+    val call = field("单次工具调用（1 至 300 秒）", server.toolCallTimeoutMs)
+    form.addView(TextView(this).apply {
+      text = "仅更改这项服务。独立目录检测最多等待 9 秒。应用更改会重启 DSH，请先完成进行中的任务。"
+    })
+    val editor = android.app.AlertDialog.Builder(this)
+      .setTitle(server.serverName + " · 超时设置")
+      .setView(android.widget.ScrollView(this).apply { addView(form) })
+      .setNegativeButton("取消", null)
+      .setNeutralButton("恢复默认值", null)
+      .setPositiveButton("应用并重启", null).show()
+    editor.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+      start.setText("12")
+      call.setText("60")
+    }
+    fun read(input: android.widget.EditText, max: Int): Int? {
+      val value = input.text.toString().trim().replace(',', '.')
+      val result = if (Regex("""[0-9]{1,3}([.][0-9]{1,3})?""").matches(value)) {
+        value.toBigDecimal().movePointRight(3).intValueExact()
+      } else null
+      if (result == null || result !in 1000..max) {
+        input.error = "请填写 1 至 " + formatSeconds(max) + " 秒，最多三位小数"
+        input.requestFocus()
+        return null
+      }
+      return result
+    }
+    editor.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+      val startMs = read(start, 12000) ?: return@setOnClickListener
+      val callMs = read(call, 300000) ?: return@setOnClickListener
+      editor.dismiss()
+      if (startMs == server.startupTimeoutMs && callMs == server.toolCallTimeoutMs) return@setOnClickListener
+      owner.dismiss()
+      runProfileMutation("正在应用 MCP 超时设置…") {
+        engineManager.setMcpServerTimeouts(server.id, startMs, callMs)
+      }
+    }
   }
 
   private fun showMcpEditor(transport: String, preset: String) {

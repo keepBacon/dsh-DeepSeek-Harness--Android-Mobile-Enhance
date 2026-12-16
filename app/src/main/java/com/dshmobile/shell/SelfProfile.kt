@@ -3,6 +3,7 @@ package com.dshmobile.shell
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.DialogInterface
+import android.graphics.Color
 import android.os.Build
 import android.os.Debug
 import android.os.Handler
@@ -10,172 +11,277 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import java.io.File
-import java.nio.file.Files
-import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
-/** Short, opt-in sample of this foreground Android process only. */
+/** Opt-in, foreground-only sampling. No WebView bridge or overlay permission. */
 object SelfProfile {
-  fun show(activity: Activity, workspace: File) {
+  // All UI transitions and the single-session guard run on the main thread.
+  private var current: Session? = null
+
+  fun show(activity: Activity, workspace: File) = present(activity, workspace, false)
+  fun showForeground(activity: Activity, workspace: File) = present(activity, workspace, true)
+
+  private fun present(activity: Activity, workspace: File, interactive: Boolean) {
     val owner = activity as? LifecycleOwner ?: return
     if (activity.isFinishing || activity.isDestroyed ||
       !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-    Session(activity, owner, workspace).show()
+    if (current != null) {
+      Toast.makeText(activity, "已有前台采样，请先停止或取消", Toast.LENGTH_SHORT).show()
+      return
+    }
+    val session = Session(activity, owner, workspace, interactive)
+    current = session
+    session.choose()
   }
-
-  private const val DURATION_MS = 10_000L
-
-  private data class Frame(val ms: Long, val intervalMs: Double, val hz: Float?)
-  private data class Resources(
-    val ms: Long, val cpuMs: Long, val javaMiB: Double, val threads: Int?, val gc: Long?,
-  )
 
   private class Session(
     private val activity: Activity,
     private val owner: LifecycleOwner,
     private val workspace: File,
+    private val interactive: Boolean,
   ) : DefaultLifecycleObserver, Choreographer.FrameCallback {
     private val main = Handler(Looper.getMainLooper())
     private val ui = Choreographer.getInstance()
     private val worker = Executors.newSingleThreadScheduledExecutor()
-    private val cancelled = AtomicBoolean()
-    private val frames = ArrayList<Frame>(1500) // Only accessed on main until finish.
-    private val samples = ArrayList<Resources>(24) // Worker only.
+    private var periodic: ScheduledFuture<*>? = null
+    private var chooser: AlertDialog? = null
+    private var modal: AlertDialog? = null
+    private var panel: LinearLayout? = null
+    private var stopButton: Button? = null
+    private var data: SelfProfileData? = null
     private var startMs = 0L
-    private var previousNs = 0L
-    private var recording = false
+    private var nextRateCheck = 0L
+    private var refreshRate = 0f
     private val finishTask = Runnable { finish() }
-    private val dialog = AlertDialog.Builder(activity)
-      .setTitle("DSH 前台采样 · 10 秒")
-      .setMessage(
-        "仅采集本应用界面进程的数据，包括主线程帧回调间隔、刷新率、进程 CPU、Java 堆、线程数和 GC 次数。多核 CPU 可超过 100%。\n\n" +
-          "回调间隔可用于发现调度延迟，无法直接说明画面渲染耗时。数据不包含其他应用或独立引擎进程。\n\n" +
-          "完成后将 CSV 保存在当前工作区。关闭窗口或离开前台会取消采样。"
-      )
-      .setPositiveButton("开始采样", null)
-      .setNegativeButton("取消", null)
-      .create()
+    private val tick = Runnable { updateCountdown() }
+    private fun dp(n: Int) = (n * activity.resources.displayMetrics.density + 0.5f).toInt()
+    private fun active() = current === this && !activity.isFinishing && !activity.isDestroyed &&
+      owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
-    fun show() {
-      dialog.setOnDismissListener { cancel() }
-      dialog.show()
-      owner.lifecycle.addObserver(this)
-      dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-        if (recording || cancelled.get()) return@setOnClickListener
-        it.isEnabled = false
-        dialog.setMessage("采样中，请保持应用在前台。关闭此窗口可取消。")
-        startMs = SystemClock.elapsedRealtime()
-        recording = true
-        worker.scheduleWithFixedDelay({
-          if (!cancelled.get() && elapsed() <= DURATION_MS) sample()
-        }, 0L, 500L, TimeUnit.MILLISECONDS)
-        ui.postFrameCallback(this)
-        main.postDelayed(finishTask, DURATION_MS)
+    fun choose() {
+      val durations = listOf(10, 30, 60)
+      val options = RadioGroup(activity).apply {
+        orientation = RadioGroup.HORIZONTAL
+        for (seconds in durations) {
+          addView(RadioButton(activity).apply {
+            id = View.generateViewId()
+            text = "$seconds 秒"
+          }, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        check(getChildAt(0).id)
       }
+      val details = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(8), dp(20), dp(6))
+        addView(options)
+        addView(TextView(activity).apply {
+          text = buildString {
+            if (interactive) append("开始后可正常使用 DSH。屏幕侧边的控件可以提前停止并保存，也可以取消。长按停止键可换边。")
+            else append("开始后保留采样窗口，适合测量静止时的基线。若要边操作边采样，请从应用设置启动。")
+            append("\n\n仅记录 DSH 界面进程的 CPU、Java 堆、线程数、GC 次数和帧回调间隔。CPU 按单核计算，可超过 100%。回调间隔反映调度情况，不能直接代表渲染耗时。")
+            append("\n\n工作区「").append(workspace.name).append("」将收到 CSV 文件，含系统版本和设备型号。离开前台会取消采样。")
+          }
+        })
+      }
+      val dialog = AlertDialog.Builder(activity)
+        .setTitle(if (interactive) "使用 DSH 时采样" else "DSH 静止基线采样")
+        .setView(ScrollView(activity).apply { addView(details) })
+        .setPositiveButton("开始采样") { _, _ ->
+          if (active()) {
+            val index = durations.indices.firstOrNull { options.getChildAt(it).id == options.checkedRadioButtonId }
+            if (index != null) begin(durations[index])
+          }
+        }
+        .setNegativeButton("取消", null)
+        .create()
+      chooser = dialog
+      dialog.setOnDismissListener {
+        chooser = null
+        if (data == null) close()
+      }
+      owner.lifecycle.addObserver(this)
+      dialog.show()
     }
 
-    override fun onPause(owner: LifecycleOwner) {
-      cancel()
-      dialog.dismiss()
+    private fun begin(seconds: Int) {
+      if (data != null) return
+      val run = SelfProfileData(seconds, interactive)
+      data = run
+      if (interactive) {
+        val host = activity.findViewById<View>(android.R.id.content) as? FrameLayout
+        if (host == null) {
+          close()
+          Toast.makeText(activity, "无法显示停止控件，未启动采样", Toast.LENGTH_LONG).show()
+          return
+        }
+        attachControls(host)
+      } else {
+        val dialog = AlertDialog.Builder(activity).setTitle("静止基线采样")
+          .setMessage("准备采样…")
+          .setPositiveButton("停止并保存", null)
+          .setNegativeButton("取消", null)
+          .create()
+        modal = dialog
+        dialog.setOnDismissListener { close() }
+        dialog.show()
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener { finish() }
+      }
+      startMs = SystemClock.elapsedRealtime()
+      periodic = worker.scheduleWithFixedDelay(
+        { if (run.collecting() && elapsed() <= run.durationMs) sample(run) },
+        0L, SelfProfileData.PERIOD_MS.toLong(), TimeUnit.MILLISECONDS,
+      )
+      ui.postFrameCallback(this)
+      main.postDelayed(finishTask, run.durationMs)
+      updateCountdown()
     }
 
-    private fun cancel() {
-      if (!cancelled.compareAndSet(false, true)) return
-      recording = false
+    private fun attachControls(host: FrameLayout) {
+      val controls = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        elevation = dp(6).toFloat()
+        setBackgroundColor(Color.rgb(16, 69, 74))
+      }
+      val layout = FrameLayout.LayoutParams(dp(106), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        gravity = Gravity.CENTER_VERTICAL or Gravity.END
+        marginStart = dp(6)
+        marginEnd = dp(6)
+      }
+      fun action(label: String, onTap: () -> Unit) = Button(activity).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        minHeight = dp(48)
+        setPadding(dp(4), dp(4), dp(4), dp(4))
+        setTextColor(Color.WHITE)
+        setBackgroundColor(Color.TRANSPARENT)
+        filterTouchesWhenObscured = true
+        setOnClickListener { onTap() }
+      }
+      val stop = action("停止并保存") { finish() }
+      stop.setOnLongClickListener {
+        val side = if ((layout.gravity and Gravity.END) == Gravity.END) Gravity.START else Gravity.END
+        layout.gravity = Gravity.CENTER_VERTICAL or side
+        controls.layoutParams = layout
+        true
+      }
+      controls.addView(stop)
+      controls.addView(action("取消采样") { close() })
+      panel = controls
+      stopButton = stop
+      host.addView(controls, layout)
+    }
+
+    private fun updateCountdown() {
+      val run = data ?: return
+      if (!run.collecting()) return
+      val left = run.durationMs - elapsed()
+      if (left <= 0) return finish()
+      val seconds = (left + 999) / 1000
+      stopButton?.text = "剩余 $seconds 秒\n停止并保存"
+      modal?.setMessage("剩余 $seconds 秒，请保持应用在前台。关闭此窗口会取消采样。")
+      main.postDelayed(tick, minOf(1000L, left))
+    }
+
+    override fun onPause(owner: LifecycleOwner) = close()
+    override fun onDestroy(owner: LifecycleOwner) = close()
+
+    private fun stopCallbacks() {
       ui.removeFrameCallback(this)
       main.removeCallbacks(finishTask)
+      main.removeCallbacks(tick)
+      periodic?.cancel(false)
+      periodic = null
+    }
+
+    private fun close() {
+      if (current !== this) return
+      current = null
+      data?.cancel()
+      stopCallbacks()
       worker.shutdownNow()
+      main.removeCallbacksAndMessages(null)
       owner.lifecycle.removeObserver(this)
+      chooser?.dismiss()
+      modal?.dismiss()
+      panel?.let { (it.parent as? ViewGroup)?.removeView(it) }
     }
 
     private fun elapsed() = SystemClock.elapsedRealtime() - startMs
 
     override fun doFrame(frameTimeNanos: Long) {
-      if (!recording) return
+      val run = data ?: return
+      if (!run.collecting()) return
       val now = elapsed()
-      if (now > DURATION_MS) return
-      if (previousNs > 0L && frameTimeNanos > previousNs && frames.size < 5000) {
-        val hz = dialog.window?.decorView?.display?.refreshRate?.takeIf { it.isFinite() && it > 0 }
-        frames.add(Frame(now, (frameTimeNanos - previousNs) / 1_000_000.0, hz))
+      if (now > run.durationMs) return finish()
+      // Avoid a display query at every frame on devices with adaptive refresh.
+      if (now >= nextRateCheck) {
+        refreshRate = activity.window.decorView.display?.refreshRate ?: 0f
+        nextRateCheck = now + 500
       }
-      previousNs = frameTimeNanos
-      ui.postFrameCallback(this)
+      run.frame(now, frameTimeNanos, refreshRate)
+      if (!run.frameCapReached()) ui.postFrameCallback(this)
     }
 
-    private fun sample() {
+    private fun sample(run: SelfProfileData) {
       val runtime = Runtime.getRuntime()
       val heap = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L)
-      samples.add(Resources(
-        elapsed(), Process.getElapsedCpuTime(), heap / 1048576.0,
-        runCatching { File("/proc/self/task").list()?.size }.getOrNull(),
-        runCatching { Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull() }.getOrNull()
-      ))
+      run.resources(
+        elapsed(), Process.getElapsedCpuTime(), heap,
+        runCatching { File("/proc/self/task").list()?.size }.getOrNull() ?: -1,
+        runCatching { Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull() }.getOrNull() ?: -1L,
+      )
     }
 
+    @Suppress("DEPRECATION")
     private fun finish() {
-      if (!recording || !dialog.isShowing || cancelled.get()) return
-      recording = false
-      ui.removeFrameCallback(this)
-      dialog.setMessage("采样完成，正在保存到工作区。")
+      val run = data ?: return
+      if (!active()) return close()
+      if (!run.finish()) return
+      stopCallbacks()
+      stopButton?.let { it.isEnabled = false; it.text = "保存中…" }
+      modal?.getButton(DialogInterface.BUTTON_POSITIVE)?.visibility = View.GONE
+      modal?.setMessage("采样完成，正在保存到工作区。")
       worker.execute {
         val message = try {
-          val file = save()
-          "已保存 ${file.name}\n\n采集到 ${frames.size} 个帧间隔和 ${samples.size} 组进程数据。可在工作台选取该文件查看帧与资源趋势。"
+          val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+          val file = run.save(workspace, "DSH-" + info.versionName + "-" + info.versionCode,
+            "Android-" + Build.VERSION.SDK_INT + "-" + Build.MODEL)
+          "已保存 " + file.name + "\n" + run.frameCount() + " 个帧间隔，" + run.sampleCount() + " 组进程数据。" +
+            if (run.frameCapReached()) "帧记录已达上限。" else ""
         } catch (_: Exception) {
-          "无法保存采样，请检查工作区是否可写以及剩余空间。"
+          "没有可用数据或工作区不可写，未保存采样。"
         }
         main.post {
-          if (dialog.isShowing && !cancelled.get()) {
-            dialog.setMessage(message)
-            dialog.getButton(DialogInterface.BUTTON_NEGATIVE).text = "关闭"
+          if (active()) {
+            if (interactive) {
+              close()
+              Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+            } else {
+              modal?.setMessage(message)
+              modal?.getButton(DialogInterface.BUTTON_NEGATIVE)?.text = "关闭"
+            }
           }
         }
       }
       worker.shutdown()
-    }
-
-    private fun csvLabel(input: String): String =
-      input.replace(Regex("[^A-Za-z0-9. _-]"), "_").take(90)
-
-    @Suppress("DEPRECATION")
-    private fun save(): File {
-      check(!cancelled.get() && workspace.isDirectory && !Files.isSymbolicLink(workspace.toPath()))
-      val root = workspace.canonicalFile
-      val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
-      val build = csvLabel("DSH-${info.versionName}-${info.versionCode}")
-      val device = csvLabel("Android-${Build.VERSION.SDK_INT}-${Build.MODEL}")
-      val group = "$build,$device,foreground-dialog"
-      val destination = File(root, "dsh-self-${UUID.randomUUID()}.csv")
-      val temp = Files.createTempFile(root.toPath(), ".dsh-sampling-", ".part")
-      try {
-        Files.newBufferedWriter(temp).use { out ->
-          out.write("timestampMs,build,device,scenario,source,frameMs,refreshHz,cpuPct,memoryMiB,threads,gcCount\n")
-          for (f in frames) {
-            out.write("${f.ms},$group,dsh-choreographer,${f.intervalMs},${f.hz ?: ""},,,,\n")
-          }
-          var last: Resources? = null
-          for (s in samples) {
-            val prev = last
-            val cpu = if (prev != null && s.ms > prev.ms && s.cpuMs >= prev.cpuMs) {
-              100.0 * (s.cpuMs - prev.cpuMs) / (s.ms - prev.ms)
-            } else null
-            val gc = if (prev?.gc != null && s.gc != null && s.gc >= prev.gc) s.gc - prev.gc else null
-            out.write("${s.ms},$group,dsh-process-java-heap,,,${cpu ?: ""},${s.javaMiB},${s.threads ?: ""},${gc ?: ""}\n")
-            last = s
-          }
-        }
-        check(!cancelled.get() && root == workspace.canonicalFile)
-        Files.move(temp, destination.toPath())
-        return destination
-      } finally {
-        Files.deleteIfExists(temp)
-      }
     }
   }
 }

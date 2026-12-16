@@ -14,7 +14,7 @@ const fields=Object.keys(units)
 const path={type:'string',minLength:1,maxLength:4096}
 const build={type:'string',minLength:1,maxLength:96,description:'Build label for records without a build field.'}
 const metric={type:'string',enum:fields}
-const format={type:'string',enum:['auto','log','csv','jsonl','perfetto'],default:'auto'}
+const format={type:'string',enum:['auto','log','csv','jsonl','perfetto','chrome'],default:'auto'}
 const common={path,build,format}
 const pair={...common,otherPath:path,otherBuild:build,metric}
 const tool=(name,description,properties=common,required=['path'])=>({
@@ -22,12 +22,14 @@ const tool=(name,description,properties=common,required=['path'])=>({
 })
 const pairs=['path','otherPath']
 export const traceLabTools=[
- tool('trace_case','Analyze local Android logcat, am start -W, CSV/JSONL measurements or uncompressed Perfetto packet metadata. Returns digest, evidence references and build labels. No capture.'),
+ tool('trace_case','Analyze local Android logcat, am start -W, CSV/JSONL or Perfetto and Chrome JSON traces (including .gz). Inspect inclusive durations and scheduling counts. Query and paging apply only to timeline slices.',{
+  ...common,query:{type:'string',maxLength:96},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100,default:24},
+ }),
  tool('crash_timeline','Group FATAL EXCEPTION, ANR, native fatal signal and skipped-frame markers by signature. Returns only class names, line references and times.'),
  tool('app_launch_lab','Summarize cold/warm/hot firstFrameMs, readyMs, launchMs by device, scenario and build. Also reads Android am start -W TotalTime with LaunchState.'),
  tool('frame_lab','Evaluate frameMs against each sample’s refreshHz. Count over-budget frames, longest consecutive streak and missing budgets.'),
  tool('app_profile','Summarize exported self-profile cpuPct, memoryMiB, threads, gcPauseMs, gcCount, and measured methodMs by method.'),
- tool('trace_compare','Compare matched device/scenario/method/launchType groups from two files. Report median changes and sample sizes. One build per cohort per file.',pair,pairs),
+ tool('trace_compare','Compare two same-format Perfetto or Chrome traces by slice name, or matched measurement groups by device, scenario, method and launch type.',pair,pairs),
  tool('metrics_table','Summarize bounded UTF-8 CSV or JSONL by build/device/scenario. Optional columns timestampMs,launchType,method. Numeric columns: '+fields.join(', ')+'. Blank cells stay missing.',{...common,metric}),
  tool('metrics_compare','Compare like-for-like measurement cohorts between two CSV or JSONL exports, reporting medians, p95 when supported, and missing groups.',pair,pairs),
  tool('metrics_plot','Return ordered, downsampled numeric series, axes, extrema and text sparklines per measurement group.',{...common,metric},['path','metric']),
@@ -64,62 +66,278 @@ async function load(input,ctx,limit) {
  }finally{await fd.close()}
 }
 
-// Read only Perfetto's outer Trace and TracePacket fields. Clock defaults and
-// incremental sequences require a full trace processor. Keep raw clocks apart.
-function perfetto(data) {
- let pos=0,budget=1500000,packets=0,trackPackets=0,ftracePackets=0,compressedPackets=0,timestamped=0
- const clocks=new Map()
- function varint(end){
-  let n=0n
-  for(let k=0;k<10;k++){
-   if(pos>=end)throw Error('truncated protobuf varint')
-   const b=data[pos++]
-   if(k===9 && b>1)throw Error('oversized protobuf varint')
-   n|=BigInt(b&127)<<BigInt(7*k)
-   if(b<128)return n
+// Both readers report inclusive durations. Keep absolute times as decimal ns
+// strings, and do all timestamp subtraction using bigint before converting to ms.
+// No debug annotations, arguments, process command lines or scheduler comm fields
+// are included. Keep only short, code-like labels and mask common secret formats.
+function timeline(a) {
+ const offset=a.offset??0,limit=a.limit??24,query=label(a.query).toLowerCase()
+ if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>100)throw Error('invalid timeline page')
+ const slices=[],stacks=new Map()
+ const stats={redactedNames:0,unresolvedNames:0,unmatchedBegins:0,unmatchedEnds:0,invalidTimes:0,
+  unsupportedClocks:0,ignoredEvents:0,incompleteSequences:0}
+ function safeName(value){
+  if(value==null||value==='')return null
+  const raw=Buffer.isBuffer(value)&&value.length<=384?value.toString():value
+  if(typeof raw==='string'&&raw.length<=96&&/^[\p{L}\p{M}\d_.$:#()[\]<> -]+$/u.test(raw)&&
+    !/password|bearer|cookie|secret|api.?key|token|authorization|[\d]{9}|[a-z\d_-]{40}/i.test(raw))return raw
+  stats.redactedNames++
+  return '[hidden]'
+ }
+ function clear(key) {
+  const stack=stacks.get(key)
+  if(stack){stats.unmatchedBegins+=stack.length;stacks.delete(key)}
+ }
+ function reset(prefix){
+  for(const key of stacks.keys())if(key.startsWith(prefix))clear(key)
+ }
+ function slice(key,phase,track,clock,start,name,reference,dur){
+  if(start==null){stats.invalidTimes++;clear(key);return}
+  if(phase==='B'){
+   if(!stacks.has(key)){
+    if(stacks.size>=2048)throw Error('too many active trace tracks')
+    stacks.set(key,[])
+   }
+   const stack=stacks.get(key)
+   if(stack.length>=128)throw Error('trace nesting exceeds 128 levels')
+   stack.push({start,name,reference})
+   return
   }
- }
- function field(end){
-  if(--budget<0)throw Error('Perfetto packet budget exceeded, export a shorter recording')
-  const key=Number(varint(end)),tag=Math.floor(key/8),type=key%8
-  if(!tag||tag>0x1fffffff)throw Error('invalid protobuf field')
-  if(type===0)return {tag,type,value:varint(end)}
-  const size=type===2?Number(varint(end)):type===1?8:type===5?4:-1
-  if(size<0||size>end-pos)throw Error('invalid or truncated protobuf field')
-  const start=pos
-  pos+=size
-  return {tag,type,start}
- }
- while(pos<data.length){
-  const outer=field(data.length)
-  if(outer.tag!==1||outer.type!==2)continue
-  const end=pos
-  pos=outer.start
-  packets++
-  let time,clock='implicit'
-  while(pos<end){
-   const f=field(end)
-   if(f.tag===8&&f.type===0)time=f.value
-   if(f.tag===58&&f.type===0)clock=f.value.toString()
-   if(f.type!==2)continue
-   if(f.tag===11)trackPackets++
-   if(f.tag===1)ftracePackets++
-   if(f.tag===50)compressedPackets++
+  let endReference=reference
+  if(phase==='E'){
+   const stack=stacks.get(key)
+   if(!stack?.length){stats.unmatchedEnds++;return}
+   const prev=stack.pop()
+   if(!stack.length)stacks.delete(key)
+   dur=start-prev.start
+   start=prev.start
+   name=prev.name
+   reference=prev.reference
   }
-  if(time===undefined)continue
-  timestamped++
-  if(!clocks.has(clock)&&clocks.size>=32)throw Error('too many clock domains')
-  const range=clocks.get(clock)||{min:time,max:time}
-  if(time<range.min)range.min=time
-  if(time>range.max)range.max=time
-  clocks.set(clock,range)
+  if(dur==null||dur<0n||dur>9007199254740991n){stats.invalidTimes++;return}
+  if(slices.length>=40000)throw Error('more than 40000 trace slices, export a shorter time range')
+  if(!name)stats.unresolvedNames++
+  slices.push({name:name||'[unnamed]',track,clock,startNs:String(start),durationMs:Number(dur)/1e6,reference,endReference})
  }
- if(!packets)throw Error('no Perfetto packets found')
- return {packets,timestamped,trackPackets,ftracePackets,compressedPackets,
-  rawTimestampRanges:[...clocks].map(([clockId,r])=>({clockId,min:String(r.min),max:String(r.max)})),
-  scope:'Packet metadata only. Clock defaults, offsets and compressed payloads are not decoded. Use an exported CSV or JSONL for performance metrics.'}
+ function finish(info) {
+  reset('')
+  const matched=slices.filter(s=>!query||s.name.toLowerCase().includes(query)||s.track.toLowerCase().includes(query))
+  matched.sort((x,y)=>x.clock.localeCompare(y.clock)||x.startNs.length-y.startNs.length||x.startNs.localeCompare(y.startNs)||x.reference-y.reference)
+  const longest=[...matched].sort((x,y)=>y.durationMs-x.durationMs).slice(0,8)
+  const entries={offset,total:matched.length,nextOffset:offset+limit<matched.length?offset+limit:null,items:matched.slice(offset,offset+limit)}
+  return {timeline:{...info,...stats,sliceCount:slices.length,matched:matched.length,longest},entries,slices}
+ }
+ return {safeName,stats,slice,finish,reset,clear}
 }
 
+// Chrome trace event format. X uses microsecond ts + dur. Synchronous B/E
+// events nest within a PID/TID pair in producer order. Async phases are skipped.
+function chromeTrace(data,a) {
+ let json
+ try {json=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data))}
+ catch {throw Error('invalid Chrome trace JSON')}
+ const events=Array.isArray(json)?json:json?.traceEvents
+ if(!Array.isArray(events)||events.length>100000)throw Error('expected Chrome traceEvents array with at most 100000 entries')
+ const t=timeline(a)
+ function ns(v){
+  if(!Number.isFinite(v)||v<0||v>Number.MAX_SAFE_INTEGER)return null
+  const whole=Math.trunc(v)
+  return BigInt(whole)*1000n+BigInt(Math.round((v-whole)*1000))
+ }
+ for(const [i,e] of events.entries()){
+  if(!['B','E','X'].includes(e?.ph)){t.stats.ignoredEvents++;continue}
+  const known=Number.isSafeInteger(e.pid)&&Number.isSafeInteger(e.tid)
+  if(!known&&e.ph!=='X'){t.stats.ignoredEvents++;continue}
+  const track=known?e.pid+'/'+e.tid:'unknown'
+  t.slice(track,e.ph,track,'chrome',ns(e.ts),e.ph==='E'?null:t.safeName(e.name),i+1,ns(e.dur))
+ }
+ return t.finish({source:'Chrome JSON',eventCount:events.length,scope:'B/E and X slices only. Inclusive wall durations. References are one-based event indices. Async events, arguments and counters are omitted.'})
+}
+
+// Perfetto TracePacket and FtraceEventBundle wire fields follow the official
+// trace schema at https://perfetto.dev/docs/reference/trace-packet-proto.
+// Skip fields we do not use and never treat a producer-defined clock as ns.
+function perfetto(data,a) {
+ const t=timeline(a)
+ const meta={packets:0,trackPackets:0,ftracePackets:0,compressedPackets:0,timestamped:0}
+ const clocks=new Map(),sequences=new Map(),tracks=new Map()
+ const cpus=new Map(),threadTimes=new Map()
+ const sched={switches:0,intervals:0,incomplete:0,lostBundles:0}
+ let budget=3000000,expanded=0,interned=0
+ function take(){
+  if(--budget<0)throw Error('Perfetto packet budget exceeded, export a shorter recording')
+ }
+ function* fields(buf,packed=false){
+  let pos=0
+  function uint(){
+   let n=0n
+   for(let k=0;k<10;k++){
+    if(pos>=buf.length)throw Error('truncated protobuf varint')
+    const b=buf[pos++]
+    if(k===9&&b>1)throw Error('oversized protobuf varint')
+    n|=BigInt(b&127)<<BigInt(7*k)
+    if(b<128)return n
+   }
+  }
+  while(pos<buf.length){
+   take()
+   if(packed){yield uint();continue}
+   const key=Number(uint()),tag=Math.floor(key/8),type=key%8
+   if(!tag||tag>0x1fffffff)throw Error('invalid protobuf field')
+   if(type===0){yield [tag,uint()];continue}
+   const size=type===2?Number(uint()):type===1?8:type===5?4:-1
+   if(size<0||size>buf.length-pos)throw Error('invalid or truncated protobuf field')
+   const start=pos
+   pos+=size
+   if(type===2)yield [tag,buf.subarray(start,pos)]
+  }
+ }
+ // Singular fields only. Repeated data uses streaming iteration instead.
+ function decode(buf,tags) {
+  const obj={}
+  for(const [tag,v] of fields(buf))if(tags.includes(tag))obj[tag]=v
+  return obj
+ }
+ const num=(row,k)=>typeof row[k]==='bigint'?row[k]:undefined
+ const msg=(row,k)=>Buffer.isBuffer(row[k])?row[k]:undefined
+ function descriptor(buf,machine){
+  const d=decode(buf,[1,2,4,10,13])
+  if(num(d,1)==null)return
+  const track=machine+'/'+d[1]
+  if(!tracks.has(track)&&tracks.size>=4096)throw Error('too many track descriptors')
+  const thread=msg(d,4)?decode(d[4],[1,2,5]):{}
+  const name=t.safeName(msg(d,2)??msg(d,10)??msg(d,13)??msg(thread,5))
+  tracks.set(track,{track,name,pid:num(thread,1)?.toString(),tid:num(thread,2)?.toString()})
+ }
+ // Only account for time bounded on both sides by consecutive switches on
+ // the same CPU and ftrace clock. Never extrapolate the first or last span.
+ function ftrace(bundle,machine){
+  const h=decode(bundle,[1,3,5])
+  if(num(h,1)==null){sched.incomplete++;return}
+  const cpu=machine+'/'+h[1],clock=String(num(h,5)??0)
+  if(num(h,3)){cpus.delete(cpu);sched.lostBundles++}
+  function change(time,next,prev){
+   sched.switches++
+   if(time==null||next==null||next>2147483647n){
+    sched.incomplete++;cpus.delete(cpu);return
+   }
+   const old=cpus.get(cpu)
+   if(old){
+    const ns=time-old.time
+    if(clock!==old.clock||ns<0n||ns>9007199254740991n||(prev!=null&&prev!==old.tid))sched.incomplete++
+    else{
+     const key=machine+'/'+old.tid
+     if(!threadTimes.has(key)&&threadTimes.size>=8192)throw Error('too many scheduling threads')
+     const item=threadTimes.get(key)||{machine,tid:String(old.tid),intervals:0,observedMs:0}
+     item.observedMs+=Number(ns)/1e6
+     item.intervals++
+     threadTimes.set(key,item)
+     sched.intervals++
+    }
+   }
+   if(cpus.size>=512&&!cpus.has(cpu))throw Error('too many scheduling CPUs')
+   cpus.set(cpu,{tid:next,time,clock})
+  }
+  for(const [id,part] of fields(bundle)){
+   if(!Buffer.isBuffer(part))continue
+   if(id===2){
+    const event=decode(part,[1,4])
+    if(!msg(event,4))continue
+    const sw=decode(event[4],[2,6])
+    change(num(event,1),num(sw,6),num(sw,2))
+   }else if(id===4){
+    const times=[],next=[]
+    for(const [tag,values] of fields(part)){
+     if(tag!==1&&tag!==3)continue
+     const out=tag===1?times:next
+     for(const v of Buffer.isBuffer(values)?fields(values,true):[values]){
+      if(out.length>=65536)throw Error('oversized compact scheduling batch')
+      out.push(v)
+     }
+    }
+    if(times.length!==next.length)throw Error('inconsistent compact scheduling arrays')
+    let at=0n
+    for(let i=0;i<times.length;i++){at+=times[i];change(at,next[i])}
+   }
+  }
+ }
+ function packet(buf,nested){
+  const p=decode(buf,[1,8,10,11,12,13,41,42,50,58,59,60,98])
+  const reference=++meta.packets
+  if(msg(p,50)){
+   if(nested||++meta.compressedPackets>1024||expanded>=32*MiB)throw Error('Perfetto compression limit')
+   const plain=zlib.inflateSync(p[50],{maxOutputLength:32*MiB-expanded})
+   expanded+=plain.length
+   trace(plain,true)
+   return
+  }
+  const machine=String(num(p,98)??0),seq=machine+':'+(num(p,10)??0)+':'
+  const flags=num(p,13)??0n
+  if(num(p,42)){
+   if(sequences.has(seq)){t.reset(seq);sequences.delete(seq)}
+   cpus.clear()
+  }
+  if(!sequences.has(seq)&&sequences.size>=2048)throw Error('too many Perfetto sequences')
+  if(!sequences.has(seq)||(flags&1n)||num(p,41))sequences.set(seq,{names:new Map(),valid:!!((flags&1n)||num(p,41))})
+  const state=sequences.get(seq)
+  if((flags&2n)&&!state.valid){t.stats.incompleteSequences++;t.reset(seq);return}
+  if(msg(p,12)){
+   for(const [tag,v] of fields(p[12])){
+    if(tag!==2||!Buffer.isBuffer(v))continue
+    const e=decode(v,[1,2])
+    if(num(e,1)&&msg(e,2)){
+     if(++interned>65536)throw Error('too many interned event names')
+     state.names.set(e[1],t.safeName(e[2]))
+    }
+   }
+  }
+  if(msg(p,60))descriptor(p[60],machine)
+  if(msg(p,1)){meta.ftracePackets++;ftrace(p[1],machine)}
+  const time=num(p,8),clock=String(num(p,58)??state.clock??'implicit')
+  if(time!=null){
+   meta.timestamped++
+   if(!clocks.has(clock)&&clocks.size>=32)throw Error('too many clock domains')
+   const range=clocks.get(clock)||{min:time,max:time}
+   if(time<range.min)range.min=time
+   if(time>range.max)range.max=time
+   clocks.set(clock,range)
+  }
+  if(msg(p,11)){
+   meta.trackPackets++
+   const e=decode(p[11],[9,10,11,23])
+   const track=machine+'/'+(num(e,11)??state.track??0n)
+   // Cross-writer matching requires a trace processor. Avoid spurious joins.
+   const key=seq+track+':'+clock
+   if(num(e,9)!==1n&&num(e,9)!==2n)t.stats.ignoredEvents++
+   else if(clock!=='implicit'&&Number(clock)>6){t.stats.unsupportedClocks++;t.clear(key)}
+   else{
+    const phase=e[9]===1n?'B':'E'
+    const name=msg(e,23)?t.safeName(e[23]):state.names.get(num(e,10))
+    t.slice(key,phase,track,clock,time,name,reference)
+   }
+  }
+  if(msg(p,59)){
+   const d=decode(p[59],[11,58])
+   state.clock=num(d,58)
+   state.track=msg(d,11)?num(decode(d[11],[11]),11):undefined
+  }
+ }
+ function trace(input,nested){
+  for(const [tag,v] of fields(input)){
+   if(tag===1&&Buffer.isBuffer(v))packet(v,nested)
+  }
+ }
+ trace(data,false)
+ if(!meta.packets)throw Error('no Perfetto packets found')
+ meta.rawTimestampRanges=[...clocks].map(([clockId,r])=>({clockId,min:String(r.min),max:String(r.max)}))
+ meta.scope='Absolute TrackEvent packet timestamps only. No clock conversion, delta timestamps or cross-sequence matching. Zlib packet compression supported.'
+ const scheduling={...sched,threadCount:threadTimes.size,
+  longest:[...threadTimes.values()].sort((x,y)=>y.observedMs-x.observedMs).slice(0,12),
+  scope:'Observed CPU residency between paired sched_switch records. TID 0 is idle. Missing edges excluded. Not attributed to a package.'}
+ const summary=t.finish({source:'Perfetto',trackCount:tracks.size,tracks:[...tracks.values()].slice(0,24),scheduling,
+  scope:'Inclusive TrackEvent slices, grouped by raw clock. Track keys are machine/UUID. References count packets from one, including compressed envelopes.'})
+ return {...summary,perfetto:meta}
+}
 // Diagnostic CSV is one physical line per record. Embedded commas and escaped
 // quotes are valid. Reject malformed cells instead of shifting columns.
 function csv(line) {
@@ -243,20 +461,56 @@ async function importTrace(input,a,ctx) {
  const buildLabel=label(a.build)
  let kind=a.format||'auto'
  if(kind==='auto'){
-  if(/\.(perfetto-trace|pftrace|perfetto)$/i.test(input))kind='perfetto'
-  else if(/\.csv$/i.test(input))kind='csv'
-  else if(/\.(jsonl|ndjson)$/i.test(input))kind='jsonl'
+  const name=input.replace(/\.gz$/i,'')
+  if(/\.(perfetto-trace|pftrace|perfetto)$/i.test(name))kind='perfetto'
+  else if(/\.json$/i.test(name))kind='chrome'
+  else if(/\.csv$/i.test(name))kind='csv'
+  else if(/\.(jsonl|ndjson)$/i.test(name))kind='jsonl'
  }
- const {data,source}=await load(input,ctx,kind==='perfetto'?32*MiB:6*MiB)
- if(kind==='auto')kind=data.includes(0)?'perfetto':'log'
- const metadata={...source,build:buildLabel||null,format:kind}
- if(kind==='perfetto')return {metadata:{...metadata,perfetto:perfetto(data)},rows:[]}
+ const cap=kind==='perfetto'?32*MiB:6*MiB
+ const raw=await load(input,ctx,cap)
+ const gzip=raw.data[0]===31&&raw.data[1]===139
+ const data=gzip?zlib.gunzipSync(raw.data,{maxOutputLength:cap}):raw.data
+ if(!data.length)throw Error('empty compressed trace')
+ if(kind==='auto'){
+  const prefix=data.toString('utf8',0,512).trimStart()
+  kind=data.includes(0)?'perfetto':/^(?:\[\s*\{\s*"|\{\s*"traceEvents")/.test(prefix)?'chrome':'log'
+ }
+ const metadata={...raw.source,build:buildLabel||null,format:kind,...(gzip?{compression:'gzip',decodedBytes:data.length}:{})}
+ if(kind==='perfetto'||kind==='chrome'){
+  const {slices,...report}=kind==='perfetto'?perfetto(data,a):chromeTrace(data,a)
+  return {metadata:{...metadata,...report},slices,rows:[]}
+ }
  if(!['log','csv','jsonl'].includes(kind)||data.includes(0))throw Error('expected UTF-8 CSV, JSONL or logcat')
  const text=new TextDecoder('utf-8',{fatal:true}).decode(data)
  const {rows,diagnostics}=parseMeasurements(text,kind,buildLabel)
  return {rows,metadata:{...metadata,...diagnostics}}
 }
 
+function compareSlices(input,other) {
+ if(!input.slices||!other.slices||input.metadata.format!==other.metadata.format)throw Error('compare two traces of the same format')
+ const groups=new Map()
+ for(const [side,rows] of [['before',input.slices],['after',other.slices]]){
+  for(const row of rows){
+   if(!row.name||row.name==='[hidden]'||row.name==='[unnamed]')continue
+   if(!groups.has(row.name))groups.set(row.name,{name:row.name,before:[],after:[]})
+   groups.get(row.name)[side].push(row.durationMs)
+  }
+ }
+ const comparison=[]
+ function stats(series){
+  return {count:series.length,medianMs:series.length?median(series.sort((x,y)=>x-y)):null}
+ }
+ for(const group of groups.values()){
+  const before=stats(group.before),after=stats(group.after)
+  const paired=!!(before.count&&after.count)
+  comparison.push({name:group.name,before,after,status:paired?'paired':'unmatched',
+   deltaMedianMs:paired?after.medianMs-before.medianMs:null})
+ }
+ comparison.sort((x,y)=>Number(y.status==='paired')-Number(x.status==='paired')||Math.abs(y.deltaMedianMs)-Math.abs(x.deltaMedianMs))
+ return {before:input.metadata,after:other.metadata,comparison:comparison.slice(0,100),total:comparison.length,
+  scope:'Inclusive duration by exact event name across all tracks. Excludes hidden and unnamed events. Confirm matching scenarios and devices before inferring a regression.'}
+}
 function median(sorted) {
  const m=Math.floor(sorted.length/2)
  return sorted.length%2?sorted[m]:(sorted[m-1]+sorted[m])/2
@@ -471,7 +725,8 @@ export async function traceLabCall(name,args,ctx) {
   if(input.metadata.format!=='log')throw Error('crash timeline requires a logcat text export')
   return input.metadata
  }
- if(input.metadata.perfetto&&name==='trace_case')return input.metadata
+ if(input.slices&&name==='trace_case')return input.metadata
+ if(input.slices&&name==='trace_compare')return compareSlices(input,await importTrace(a.otherPath,{...a,build:a.otherBuild},ctx))
  const selected=focus[name]||(a.metric?[a.metric]:fields)
  const cohorts=groups(input.rows,selected,name==='metrics_plot')
  const statistics='Median of valid samples, nearest-rank p95 for n ≥ 20. MAD outliers require n ≥ 8 and nonzero MAD.'

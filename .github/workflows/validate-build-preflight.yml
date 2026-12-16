@@ -271,6 +271,9 @@ jobs:
           node scripts/test-dsh-trace-lab.mjs
           node scripts/test-dsh-mcp-lab.mjs
           node scripts/test-dsh-lab-integration.mjs
+          node scripts/test-dsh-lab-memory.mjs
+          node scripts/test-dsh-lab-tasks.mjs
+          bash scripts/test-android-self-profile.sh
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           PYTHONPATH=scripts python3 - "$tmp" <<'PYCLIENT'

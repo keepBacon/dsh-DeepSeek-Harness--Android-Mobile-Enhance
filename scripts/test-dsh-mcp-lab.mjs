@@ -202,3 +202,142 @@ test('real mobile dispatch aggregates sibling schemas and rejects unknown resour
   const preview=await dispatch('mcp_resources',{prompt:'performance_review',project:'DSH'})
   assert.match(preview.structuredContent.messages[0].content.text,/DSH/)
 })
+
+test('optional directories multiplex by request ID and disclose only labels',async()=>{
+  const optional=fixture.replace("    send({jsonrpc:'2.0',id,result})",String.raw`
+    if(method==='resources/list') {
+      result=params.cursor==='second'?{resources:[{name:'手册',uri:'file:///sensitive'}]}:{
+        resources:[{name:'quick start',description:process.env.PRIVATE,uri:'secret:'+process.env.PRIVATE},
+          {name:process.env.PRIVATE,uri:'a:b'},{name:'private/path',uri:'test:local'}],
+        nextCursor:'second'}
+      return setTimeout(()=>send({jsonrpc:'2.0',id,result}),50)
+    }
+    if(method==='prompts/list')result={prompts:[{name:'test_prompt',arguments:[{name:process.env.PRIVATE}]}]}
+    send({jsonrpc:'2.0',id,result})
+  `)
+  const spec={transport:'stdio',command:process.execPath,args:['-e',optional],env:{PRIVATE:privateValue},sensitive:[privateValue]}
+  const out=await probe(spec)
+  assert.deepEqual(out.names,['final','tool2'])
+  assert.deepEqual(out.optional.resources.names,['quick start','手册'])
+  assert.deepEqual(out.optional.prompts.names,['test_prompt'])
+  assert.equal(out.optional.resources.hidden,2)
+  assert.equal(out.optional.resources.pages,2)
+  assert(!JSON.stringify(out).includes('file:///'))
+  const budget=await probe({...spec,startupTimeoutMs:1000,args:['-e',optional.replace("if(method==='resources/list') {","if(method==='resources/list') { return;")]})
+  assert.equal(budget.ok,true)
+  assert.equal(budget.stage,'complete')
+  assert.deepEqual(budget.names,out.names)
+  assert.equal(budget.optional.resources.reason,'timeout')
+  assert.equal(budget.optional.prompts.ok,true)
+  assert.ok(budget.elapsedMs>=800&&budget.elapsedMs<4000)
+  const partial=await probe({...spec,args:['-e',optional.replace("if(method==='resources/list') {","if(method==='resources/list') { return send({jsonrpc:'2.0',id,error:{code:-32601,message:process.env.PRIVATE}});")]})
+  assert.equal(partial.optional.resources.reason,'rpc')
+  assert.equal(partial.optional.prompts.ok,true)
+  assert.equal(partial.ok,true)
+  const loop=await probe({...spec,args:['-e',optional.replace("params.cursor==='second'?{resources","false?{resources")]})
+  assert.equal(loop.optional.resources.reason,'cursor_loop')
+  assert.equal(loop.ok,true)
+  const many=await probe({...spec,args:['-e',optional.replace("prompts:[{name:'test_prompt',arguments:[{name:process.env.PRIVATE}]}]","prompts:Array.from({length:65},(_,i)=>({name:'a'+i}))")]})
+  assert.equal(many.optional.prompts.names.length,64)
+  assert.equal(many.optional.prompts.truncated,true)
+  assert.equal(many.ok,true)
+})
+
+test('optional HTTP metadata without tools is isolated by capability, with no read or get actions',async t=>{
+  const methods=[]
+  const server=createServer(async(req,res)=>{
+    const chunks=[]
+    for await(const b of req)chunks.push(b)
+    const {id,method}=JSON.parse(Buffer.concat(chunks))
+    methods.push(method)
+    if(method==='notifications/initialized')return res.writeHead(202).end()
+    if(method==='prompts/list')return res.writeHead(503).end(privateValue)
+    if(method==='initialize'||method==='resources/list'){
+      const result=method==='initialize'
+        ?{protocolVersion:'2025-06-18',capabilities:{prompts:{},resources:{}}}
+        :{resources:[{name:'release_notes',uri:'file://'+privateValue},{name:privateValue,uri:'test:secret'}]}
+      return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({id,jsonrpc:'2.0',result}))
+    }
+    res.writeHead(400).end()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeAllConnections();server.close()})
+  const url='http://127.0.0.1:'+server.address().port+'/?sample='+privateValue
+  const report=await probe({transport:'streamable-http',url,headers:{}})
+  assert.equal(report.ok,true)
+  assert.deepEqual(report.names,[])
+  assert.equal(report.optional.prompts.reason,'http')
+  assert.deepEqual(report.optional.resources.names,['release_notes'])
+  assert.equal(report.optional.resources.hidden,1)
+  assert.deepEqual(methods.sort(),['initialize','notifications/initialized','prompts/list','resources/list'])
+})
+
+test('diagnosis trims history and marks optional caches stale with no peer traffic',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'dsh-mcp-metadata-'))
+  const env=process.env.DSH_MCP_LAB
+  process.env.DSH_MCP_LAB=dir
+  t.after(async()=>{
+    if(env===undefined)delete process.env.DSH_MCP_LAB
+    else process.env.DSH_MCP_LAB=env
+    await rm(dir,{recursive:true,force:true})
+  })
+  const server={name:'metadata',transport:'stdio',id:'a'.repeat(32),revision:'e'.repeat(64),enabled:true,
+    startupTimeoutMs:4000,toolCallTimeoutMs:85000}
+  const args={server:server.name}
+  const success={at:200,stage:'complete',ok:true,names:['safe'],features:['resources','prompts','tools'],
+    optional:{resources:{ok:true,count:2},prompts:{ok:false,reason:'timeout',error:privateValue}}}
+  const record={revision:server.revision,success:{at:200,names:['one']},latest:success,history:Array.from({length:12},(_,i)=>({...success,at:i+1})),
+    directories:{resources:{at:200,names:['alpha','beta'],hidden:1,uris:[privateValue]},prompts:{at:100,names:['prior'],example:privateValue}}}
+  const save=()=>writeFile(join(dir,server.id+'.json'),JSON.stringify(record))
+  await writeFile(join(dir,'servers.json'),JSON.stringify({schema:1,servers:[server]}))
+  await save()
+  const diag=await mcpLabCall('mcp_diagnose',args,ctx)
+  assert.equal(diag.startupTimeoutMs,4000)
+  assert.equal(diag.toolCallTimeoutMs,85000)
+  assert.equal(diag.history.length,8)
+  assert.equal(diag.consecutiveFailures,0)
+  assert.deepEqual(diag.failedKinds,['prompts'])
+  assert.equal(diag.directories.prompts.stale,true)
+  assert(!JSON.stringify(diag).includes(privateValue))
+  const first=await mcpLabCall('mcp_resources',{...args,limit:2},ctx)
+  assert.equal(first.nextOffset,2)
+  assert.equal(first.sections[0].state,'snapshot')
+  assert.equal(first.sections[1].state,'stale')
+  assert.equal(first.labels[0].name,'alpha')
+  assert(!JSON.stringify(first).includes(privateValue))
+  const second=await mcpLabCall('mcp_resources',{...args,offset:2},ctx)
+  assert.deepEqual(second.labels,[{kind:'prompts',name:'prior'}])
+  await assert.rejects(mcpLabCall('mcp_resources',{...args,uri:'file:///example'},ctx),/metadata only/)
+  await assert.rejects(mcpLabCall('mcp_resources',{...args,kind:'bad'},ctx),/Invalid directory/)
+  record.latest={at:202,stage:'initialize',ok:false,reason:'timeout',message:privateValue}
+  record.history=[success,{...record.latest,at:201},record.latest]
+  await save()
+  const failed=await mcpLabCall('mcp_diagnose',args,ctx)
+  assert.equal(failed.state,'stale')
+  assert.equal(failed.consecutiveFailures,2)
+  assert.equal(failed.successCount,1)
+  assert.equal(failed.autoRetry,false)
+  assert.match(failed.nextStep,/上限/)
+  assert(!JSON.stringify(failed).includes(privateValue))
+  const catalog=await mcpLabCall('mcp_resources',{...args,kind:'resources'},ctx)
+  assert.equal(catalog.sections[0].state,'stale')
+  assert.deepEqual(catalog.labels.map(x=>x.name),['alpha','beta'])
+})
+
+test('saved timeout settings configure the Host, retaining default deadlines for legacy data',async()=>{
+  const kt=await readFile(new URL('../app/src/main/java/com/dshmobile/shell/McpConfigManager.kt',import.meta.url),'utf8')
+  const row=kt.slice(kt.indexOf('private fun serverRow('))
+  for(const key of ['startupTimeoutMs','toolCallTimeoutMs']){
+    assert.equal(kt.split('timeout(obj, "'+key+'",').length-1,2)
+    assert.ok(kt.includes('.put("'+key+'", server.'+key+')'))
+    assert.ok(row.includes('.append(server.'+key+')'))
+  }
+  assert.match(kt,/startupTimeoutMs in 1000\.\.12000/)
+  assert.match(kt,/toolCallTimeoutMs in 1000\.\.300000/)
+  assert.match(kt,/fun setServerTimeouts\(/)
+  assert.match(kt,/previous.length\(\) - 7/)
+  assert.match(kt,/\.put\("history", history\.put\(report\)\)/)
+  assert.match(kt,/section\?\.remove\("names"\)/)
+  assert.match(kt,/\.put\("directories", directories\)/)
+})

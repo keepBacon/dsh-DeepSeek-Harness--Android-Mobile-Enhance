@@ -23,6 +23,8 @@ data class McpServerConfig(
   val headerKeys: List<String> = emptyList(),
   val enabled: Boolean = true,
   val preset: String = "generic",
+  val startupTimeoutMs: Int = 12000,
+  val toolCallTimeoutMs: Int = 60000,
 )
 
 class McpConfigManager(
@@ -93,6 +95,21 @@ class McpConfigManager(
     probeFile(server).delete()
   }
 
+  /** Edit only the budgets. Preserve credentials and the last working directory. */
+  @Synchronized fun setServerTimeouts(id: String, startupTimeoutMs: Int, toolCallTimeoutMs: Int) {
+    val root = readRootStrictForMutation()
+    var found = false
+    val next = readServers(root).map { server ->
+      if (server.id != id) server else {
+        found = true
+        server.copy(startupTimeoutMs = startupTimeoutMs, toolCallTimeoutMs = toolCallTimeoutMs)
+          .also { validate(it) }
+      }
+    }
+    require(found) { "找不到 MCP 服务器" }
+    writeServers(root, next)
+  }
+
   @Synchronized fun setServerEnabled(id: String, enabled: Boolean) {
     val root = readRootStrictForMutation()
     var found = false
@@ -139,6 +156,8 @@ class McpConfigManager(
     fun registerSnapshot(server: McpServerConfig, blocked: Boolean) {
       inventory.put(JSONObject().put("name", server.serverName).put("id", probeId(server))
         .put("revision", probeRevision(server)).put("transport", server.transport)
+        .put("startupTimeoutMs", server.startupTimeoutMs)
+        .put("toolCallTimeoutMs", server.toolCallTimeoutMs)
         .put("enabled", server.enabled).put("blocked", blocked))
     }
     // Read one consistent configuration generation for all MCP services.
@@ -273,10 +292,15 @@ class McpConfigManager(
 
   private fun probeFile(server: McpServerConfig) = File(labDir, probeId(server) + ".json")
 
-  private fun probeRevision(server: McpServerConfig): String =
-    java.security.MessageDigest.getInstance("SHA-256")
-      .digest(server.toString().toByteArray(Charsets.UTF_8))
+  private fun probeRevision(server: McpServerConfig): String {
+    // Retain compatibility with snapshots made before timeouts were added.
+    // Timing budgets alter neither the endpoint nor the provider identity.
+    val suffix = ", startupTimeoutMs=${server.startupTimeoutMs}, toolCallTimeoutMs=${server.toolCallTimeoutMs})"
+    val identity = server.toString().removeSuffix(suffix) + ")"
+    return java.security.MessageDigest.getInstance("SHA-256")
+      .digest(identity.toByteArray(Charsets.UTF_8))
       .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+  }
 
   /**
    * An explicit action in native settings. The selected definition must still
@@ -327,6 +351,7 @@ class McpConfigManager(
       "NODE_EXTRA_CA_CERTS" to File(usrDir, "etc/tls/cert.pem").absolutePath,
     )
     val spec = JSONObject().put("transport", server.transport)
+      .put("startupTimeoutMs", server.startupTimeoutMs)
     // Use the same per-server keys as the Android Host. No other server's
     // values, raw stderr, endpoint or command line are part of the report.
     val sensitive = JSONArray()
@@ -395,18 +420,53 @@ class McpConfigManager(
     val now = System.currentTimeMillis()
     val names = report.remove("names") as? JSONArray
     val complete = report.optBoolean("ok") && names != null
-    val entry = JSONObject().put("revision", revision).put("latest", report.put("at", now))
-    if (complete) entry.put("success", JSONObject().put("at", now).put("names", names))
-    else if (oldCatalog != null) entry.put("success", oldCatalog)
+    val entry = JSONObject().put("revision", revision)
+    report.put("at", now).put("startupTimeoutMs", server.startupTimeoutMs)
+    if (complete && names != null) {
+      entry.put("success", JSONObject().put("at", now).put("names", names))
+      report.put("toolCount", names.length())
+    } else if (oldCatalog != null) {
+      entry.put("success", oldCatalog)
+    }
+
+    // Optional directories have independent failure states. Never duplicate
+    // potentially large lists in the rolling diagnostic history.
+    val directories = JSONObject()
+    val capabilities = listOf("resources", "prompts")
+    val features = report.optJSONArray("features") ?: JSONArray()
+    val advertised = List(features.length()) { features.optString(it) }
+    for (kind in capabilities) {
+      val section = report.optJSONObject("optional")?.optJSONObject(kind)
+      val labels = section?.remove("names") as? JSONArray
+      if (complete && section?.optBoolean("ok") == true && labels != null) {
+        directories.put(kind, JSONObject().put("at", now).put("names", labels)
+          .put("truncated", section.optBoolean("truncated")).put("hidden", section.optInt("hidden")))
+      } else if (!complete || kind in advertised) {
+        old?.optJSONObject("directories")?.optJSONObject(kind)?.let { directories.put(kind, it) }
+      }
+    }
+    entry.put("latest", report).put("directories", directories)
+    val previous = old?.optJSONArray("history")
+    val history = JSONArray()
+    if (previous != null) {
+      for (i in maxOf(0, previous.length() - 7) until previous.length()) {
+        previous.optJSONObject(i)?.let { history.put(it) }
+      }
+    } else {
+      old?.optJSONObject("latest")?.let { history.put(it) }
+    }
+    entry.put("history", history.put(report))
     writeFileAtomically(file, entry.toString())
     return buildString {
       append("独立探测，不影响正在使用的 Host。\n")
+      val successes = (0 until history.length()).count { history.optJSONObject(it)?.optBoolean("ok") == true }
+      append("最近 ").append(history.length()).append(" 次探测，工具目录成功 ").append(successes).append(" 次\n")
+      append("本次探测上限 ").append(minOf(server.startupTimeoutMs, 9000)).append(" ms\n")
       if (complete && names != null) {
         append("工具 ").append(names.length()).append(" 个 · ").append(report.optInt("pages")).append(" 页\n")
         if (server.transport == STDIO) append("进程创建 ").append(report.optLong("launchMs")).append(" ms · ")
         append("握手 ").append(report.optLong("handshakeMs")).append(" ms · 目录 ")
           .append(report.optLong("discoveryMs")).append(" ms\n")
-        val features = report.optJSONArray("features") ?: JSONArray()
         val labels = List(features.length()) { index ->
           when (features.optString(index)) {
             "tools" -> "工具"
@@ -416,6 +476,20 @@ class McpConfigManager(
           }
         }
         append("能力 ").append(labels.joinToString("、").ifEmpty { "未声明" }).append("\n")
+        for (kind in capabilities) {
+          if (kind !in advertised) continue
+          val section = report.optJSONObject("optional")?.optJSONObject(kind)
+          append(if (kind == "resources") "资源" else "提示模板")
+          if (section?.optBoolean("ok") == true) {
+            append(" ").append(section.optInt("count")).append(" 项")
+            if (section.optBoolean("truncated")) append("（已截断）")
+            if (section.optInt("hidden") > 0) append("（部分名称已隐藏）")
+          } else {
+            append("目录读取失败")
+            if (directories.has(kind)) append("，保留上次结果")
+          }
+          append('\n')
+        }
         for (i in 0 until minOf(20, names.length())) append("\n").append(names.getString(i))
         if (names.length() > 20) append("\n其余工具可通过 mcp_inventory 分页查看。")
       } else {
@@ -462,6 +536,13 @@ class McpConfigManager(
     return List(array.length()) { index -> array.getString(index) }
   }
 
+  private fun timeout(obj: JSONObject, key: String, fallback: Int): Int {
+    if (!obj.has(key)) return fallback
+    val raw = obj.opt(key)
+    require(raw is Int) { "MCP 超时必须为整数毫秒" }
+    return raw
+  }
+
   private fun readServersForRuntime(root: JSONObject): List<McpServerConfig> {
     if (root.optInt("schema", 1) != 1) {
       Log.w(tag, "Unsupported MCP config schema; external servers not loaded")
@@ -488,6 +569,8 @@ class McpConfigManager(
           headerKeys = readSecretKeys(obj, "headerKeys"),
           enabled = obj.optBoolean("enabled", true),
           preset = obj.optString("preset", "generic"),
+          startupTimeoutMs = timeout(obj, "startupTimeoutMs", 12000),
+          toolCallTimeoutMs = timeout(obj, "toolCallTimeoutMs", 60000),
         )
         validate(server)
         if (server.serverName in names || server.id in ids)
@@ -524,6 +607,8 @@ class McpConfigManager(
         headerKeys = readSecretKeys(obj, "headerKeys"),
         enabled = obj.optBoolean("enabled", true),
         preset = obj.optString("preset", "generic"),
+        startupTimeoutMs = timeout(obj, "startupTimeoutMs", 12000),
+        toolCallTimeoutMs = timeout(obj, "toolCallTimeoutMs", 60000),
       )
       validate(server)
       result += server
@@ -548,7 +633,9 @@ class McpConfigManager(
         .put("envKeys", JSONArray(server.envKeys))
         .put("headerKeys", JSONArray(server.headerKeys))
         .put("enabled", server.enabled)
-        .put("preset", server.preset))
+        .put("preset", server.preset)
+        .put("startupTimeoutMs", server.startupTimeoutMs)
+        .put("toolCallTimeoutMs", server.toolCallTimeoutMs))
     }
     root.put("servers", array)
     writeRoot(root)
@@ -580,6 +667,8 @@ class McpConfigManager(
 
   private fun validate(server: McpServerConfig) {
     UUID.fromString(server.id)
+    require(server.startupTimeoutMs in 1000..12000) { "启动超时应在 1 至 12 秒之间" }
+    require(server.toolCallTimeoutMs in 1000..300000) { "工具调用超时应在 1 至 300 秒之间" }
     require(Regex("^[A-Za-z0-9_-]{1,32}$").matches(server.serverName) && server.serverName !in BUILTIN_NAMES) { "MCP 命名空间无效" }
     require(server.envKeys.size <= 32 && server.envKeys.distinct().size == server.envKeys.size &&
       server.envKeys.all { Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$").matches(it) }) {
@@ -770,11 +859,12 @@ class McpConfigManager(
         append("    headers: {}\n")
       }
     }
-    append("    toolCallTimeoutMs: 60000\n")
+    append("    toolCallTimeoutMs: ").append(server.toolCallTimeoutMs).append('\n')
     // MCP apply() awaits connection.ready even if failOnStartupError=false.
     // Bound handshake + initial tools/list so one stuck server cannot hold the
     // whole Cordis plugin tree before the Web Gateway binds its listener.
-    append("    startupTimeoutMs: 12000\n")
+    if (server.startupTimeoutMs == 12000) append("    startupTimeoutMs: 12000\n")
+    else append("    startupTimeoutMs: ").append(server.startupTimeoutMs).append('\n')
     append("    failOnStartupError: false")
   }
 

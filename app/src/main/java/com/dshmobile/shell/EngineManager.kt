@@ -239,6 +239,14 @@ class EngineManager(private val context: Context, private val pickToken: String?
     PluginCommandResult(false, -3, t.message ?: t.javaClass.simpleName)
   }
 
+  fun setMcpServerTimeouts(id: String, startMs: Int, callMs: Int): PluginCommandResult = try {
+    mcpConfigManager.setServerTimeouts(id, startMs, callMs)
+    mcpConfigManager.ensureRuntimePatch(ShellState.safeModeEnabled(context))
+    PluginCommandResult(true, 0, "MCP 超时设置已更新")
+  } catch (t: Throwable) {
+    PluginCommandResult(false, -3, t.message ?: t.javaClass.simpleName)
+  }
+
   fun removeMcpServer(id: String): PluginCommandResult = try {
     mcpConfigManager.remove(id)
     SecureCredentialStore.clearMcpBearerToken(context, id)

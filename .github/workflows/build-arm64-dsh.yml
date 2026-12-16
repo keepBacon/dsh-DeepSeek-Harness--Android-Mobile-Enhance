@@ -1,7 +1,7 @@
 name: Build DSH on GitHub (Android ARM64, no Termux)
 on:
   push:
-    branches: [main] # Upgrade branch builds require workflow_dispatch
+    branches: [main, feat/android-analysis-workbench]
     paths:
       - '.github/workflows/build-arm64-dsh.yml'
       - 'scripts/ci-assemble-github-runtime.py'
@@ -80,9 +80,11 @@ on:
         type: boolean
         default: true
 permissions:
-  contents: write
+  contents: read
 jobs:
   signing-key-preflight:
+    # The lab branch only requests a signed Actions artifact on explicit builds.
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/feat/android-analysis-workbench' && contains(github.event.head_commit.message, '[arm64]'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -186,7 +188,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=45
+          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=47
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -207,7 +209,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 45 \
+            --version-code 47 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.2.2-rc.5
       - name: Create and verify direct APK / distribution ZIP
@@ -244,7 +246,7 @@ jobs:
     needs: assemble-legacy-signed
     # Publish verified signed APKs on the branch that actually triggers
     # automatic builds; manual dispatch can opt out of Release publishing.
-    if: (github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.ref != 'refs/heads/feat/android-analysis-workbench' && ((github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:

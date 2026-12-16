@@ -15,8 +15,8 @@ const search={...page,query:{type:'string',maxLength:256}}
 const tool=(name,description,more={},required=[])=>({name,description,inputSchema:{
  type:'object',properties:{path,...more},required:['path',...required],additionalProperties:false}})
 export const apkLabTools=[
- tool('apk_case','Fingerprint a local APK and optional split APKs. Return manifest, DEX, ABI and paged file metadata without extraction.',{splits,...search}),
- tool('apk_delta','Compare first and second APK versions, including manifest and compressed/uncompressed file deltas.',{otherPath:path,...page},['otherPath']),
+ tool('apk_case','Fingerprint a local APK and optional split APKs. Return manifest, split consistency, DEX header counts, ABI and paged file metadata. Signature verification is separate.',{splits,...search}),
+ tool('apk_delta','Compare two APKs by manifest, DEX class definitions and method IDs, ABI and resource kind. Reports compressed and original sizes.',{otherPath:path,...page},['otherPath']),
  tool('apk_signing','Verify APK certificates and compare SHA-256 signer sets for versions or splits using apksigner.',{splits,otherPath:path}),
  tool('apk_resources','Search packaged resources and possible duplicates. Pass layout for an XML tree, or table for aapt2 resource IDs.',{...search,layout:path,table:{type:'boolean'}}),
  tool('dex_index','Search defined classes or method references in DEX files. Narrow with dex, e.g. classes2.dex.',{...search,dex:path,view:{type:'string',enum:['classes','methods']}}),
@@ -94,13 +94,18 @@ async function directory(fd,size) {
  ensure(i===length&&entries.has('AndroidManifest.xml'),'Missing AndroidManifest.xml or invalid APK directory length')
  return {entries,at}
 }
-async function member(apk,e,cap) {
- ensure(e&&e.size<=cap&&e.packed<=cap+MiB,'APK member exceeds read limit')
+async function memberStart(apk,e) {
  const h=await bytes(apk.fd,e.offset,30),n=u16(h,26)
  ensure(u32(h,0)===0x04034b50&&u16(h,8)===e.method&&n<=1024&&!(u16(h,6)&1),'Invalid APK member header')
  const start=e.offset+30+n+u16(h,28)
  ensure(start+e.packed<=apk.at&&(await bytes(apk.fd,e.offset+30,n)).toString()===e.name,'APK member mismatch')
  ensure(e.method===0||e.method===8,'Unsupported APK compression')
+ ensure(e.method!==0||e.packed===e.size,'Stored ZIP member size mismatch')
+ return start
+}
+async function member(apk,e,cap) {
+ ensure(e&&e.size<=cap&&e.packed<=cap+MiB,'APK member exceeds read limit')
+ const start=await memberStart(apk,e)
  const raw=await bytes(apk.fd,start,e.packed)
  const data=e.method===8?await inflate(raw,{maxOutputLength:Math.max(e.size,1)}):raw
  ensure(data.length===e.size&&(!zlib.crc32||zlib.crc32(data)===e.crc),'APK member size or CRC mismatch')
@@ -119,7 +124,7 @@ async function withApk(ctx,input,fn) {
 }
 const dexFile=name=>/^classes(?:[2-9]|[1-9]\d+)?\.dex$/.test(name)
 const nativeFile=name=>/^lib\/[^/]+\/[^/]+\.so$/.test(name)
-const fields=['packageName','versionName','versionCode','minSdk','targetSdk','applicationLabel','launchableActivity']
+const fields=['packageName','versionName','versionCode','versionCodeMajor','split','configForSplit','minSdk','targetSdk','applicationLabel','launchableActivity']
 // Android binary XML stores indices in a single UTF-8 or UTF-16 string
 // pool. Resolve literal attributes only. Resource references stay as IDs.
 function stringPool(b) {
@@ -148,13 +153,15 @@ function stringPool(b) {
 function binaryManifest(b) {
  ensure(u16(b,0)===3&&u16(b,2)===8&&u32(b,4)===b.length,'Expected binary XML')
  const out={...Object.fromEntries(fields.map(k=>[k,null])),source:'binary-xml',permissions:[],components:[],partial:false}
- let string,activity,filter
+ let string,activity,filter,rootSeen=false,nodes=0,attributes=0
  const stack=[]
+ out.usesSplits=[]
  function collect(list,item) {
   if(list.length<256&&item.length<=256)list.push(item)
   else out.partial=true
  }
  for(let pos=8;pos<b.length;) {
+  ensure(++nodes<=65536,'Manifest chunk budget exceeded')
   const type=u16(b,pos),header=u16(b,pos+2),size=u32(b,pos+4)
   ensure(header>=8&&size>=header&&pos+size<=b.length,'Invalid manifest chunk')
   if(type===1) {
@@ -167,13 +174,22 @@ function binaryManifest(b) {
    const tag=string(u32(b,ext+4))
    if(type===0x102) {
     ensure(stack.length<256&&size>=header+20,'Invalid manifest start')
+    if(!stack.length) {
+     ensure(!rootSeen&&tag==='manifest','Expected a single manifest root')
+     rootSeen=true
+    }
     stack.push(tag)
     const start=ext+u16(b,ext+8),stride=u16(b,ext+10),count=u16(b,ext+12)
     ensure(start>=ext+20&&stride>=20&&start+stride*count<=pos+size,'Invalid manifest attributes')
+    attributes+=count
+    ensure(attributes<=65536&&count<=1024,'Manifest attribute budget exceeded')
     const attrs=Object.create(null)
     for(let i=0;i<count;i++) {
      const p=start+i*stride,key=string(u32(b,p+4))
-     if(!['package','versionName','versionCode','minSdkVersion','targetSdkVersion','label','name','split'].includes(key))continue
+     if(!['package','versionName','versionCode','versionCodeMajor','minSdkVersion','targetSdkVersion','label','name','split','configForSplit'].includes(key))continue
+     const ns=u32(b,p)
+     if(ns!==0xffffffff&&string(ns)!=='http://schemas.android.com/apk/res/android')continue
+     ensure(!Object.hasOwn(attrs,key)&&u16(b,p+12)===8,'Invalid or duplicate manifest attribute')
      const raw=u32(b,p+8),kind=b[p+15],data=u32(b,p+16)
      const value=raw!==0xffffffff?string(raw):kind===3?string(data):kind===1?'@0x'+data.toString(16):String(data)
      attrs[key]=value.slice(0,512)
@@ -183,12 +199,15 @@ function binaryManifest(b) {
      out.packageName=attrs.package??null
      out.versionName=attrs.versionName??null
      out.versionCode=attrs.versionCode??null
-     out.split=attrs.split??null
+     out.versionCodeMajor=attrs.versionCodeMajor??null
+     out.split=attrs.split||null
+     out.configForSplit=attrs.configForSplit||null
     }
-    if(tag==='uses-sdk'){out.minSdk=attrs.minSdkVersion??null;out.targetSdk=attrs.targetSdkVersion??null}
-    if(tag==='application')out.applicationLabel=attrs.label??null
-    if(/^uses-permission(?:-sdk-?\d+)?$/.test(tag)&&attrs.name)collect(out.permissions,attrs.name)
-    if(['activity','activity-alias','provider','receiver','service'].includes(tag)&&attrs.name) {
+    if(stack.length===2&&tag==='uses-split'&&attrs.name)collect(out.usesSplits,attrs.name)
+    if(stack.length===2&&tag==='uses-sdk'){out.minSdk=attrs.minSdkVersion??null;out.targetSdk=attrs.targetSdkVersion??null}
+    if(stack.length===2&&tag==='application')out.applicationLabel=attrs.label??null
+    if(stack.length===2&&/^uses-permission(?:-sdk-?\d+)?$/.test(tag)&&attrs.name)collect(out.permissions,attrs.name)
+    if(stack.length===3&&stack[1]==='application'&&['activity','activity-alias','provider','receiver','service'].includes(tag)&&attrs.name) {
      collect(out.components,tag+' '+attrs.name)
      if(tag.startsWith('activity'))activity=attrs.name
     }
@@ -209,22 +228,79 @@ function binaryManifest(b) {
  ensure(!stack.length&&out.packageName,'Incomplete binary manifest')
  return out
 }
-async function inspect(ctx,apk) {
+// APK overview and version comparison need only the 112-byte standalone
+// header, never the whole DEX pool. This is deliberately not a CRC test.
+// Full class and method views still use member() and verify the whole blob.
+async function dexOverview(apk,entries) {
+ const summary={scope:'standalone headers only',files:entries.length,read:0,size:0,packed:0,
+  classes:0,methodReferences:0,partial:false}
+ const dex=[]
+ for(const e of entries) {
+  summary.packed+=e.packed
+  summary.size+=e.size
+  if(dex.length>=256){summary.partial=true;continue}
+  const row=fileInfo(e)
+  dex.push(row)
+  if(dex.length>64){summary.partial=true;continue}
+  try {
+   const start=await memberStart(apk,e)
+   ensure(e.size>=112,'Incomplete DEX header')
+   let data
+   if(e.method===0)data=await bytes(apk.fd,start,112)
+   else for(const n of [512,4096]) {
+    const prefix=await bytes(apk.fd,start,Math.min(e.packed,n))
+    data=await inflate(prefix,{finishFlush:zlib.constants.Z_SYNC_FLUSH,maxOutputLength:Math.min(e.size,5*MiB)})
+    if(data.length>=112||n>=e.packed)break
+   }
+   const header=dexHeader(data,e.size)
+   row.version=header.version
+   row.classes=header.classes.count
+   row.methodReferences=header.methods.count
+   summary.classes+=row.classes
+   summary.methodReferences+=row.methodReferences
+   summary.read++
+  } catch(e) {
+   row.error=String(e.message).slice(0,160)
+   summary.partial=true
+  }
+ }
+ if(summary.partial) {
+  summary.classes=null
+  summary.methodReferences=null
+  summary.omitted=Math.max(0,entries.length-64)
+ }
+ return {dex,dexSummary:summary}
+}
+function compareDex(x,y) {
+ const partial=x.partial||y.partial
+ return {files:y.files-x.files,sizeDelta:y.size-x.size,packedDelta:y.packed-x.packed,partial,
+  classes:partial?null:y.classes-x.classes,methodReferences:partial?null:y.methodReferences-x.methodReferences}
+}
+async function inspect(ctx,apk,includeDex=true) {
  const sha256=await digest(apk.fd,apk.size)
- let manifest=null,manifestError
+ let manifest=null,manifestError,binaryManifestError
  try {
   const data=await member(apk,apk.entries.get('AndroidManifest.xml'),8*MiB)
   try {manifest=binaryManifest(data)}
-  catch {manifest=await inspectWithAapt(ctx,apk)}
+  catch(e) {
+   binaryManifestError=String(e.message).slice(0,160)
+   manifest=await inspectWithAapt(ctx,apk)
+  }
  } catch(e) {manifestError=String(e.message).slice(0,256)}
- const all=[...apk.entries.values()]
- const abis=[...new Set(all.filter(f=>nativeFile(f.name)).map(f=>f.name.split('/')[1]))]
- return {path:apk.path,size:apk.size,sha256,manifest,manifestError,abis:abis.slice(0,64),files:all.length,
-  dex:all.filter(f=>dexFile(f.name)).slice(0,256).map(fileInfo)}
+ const abiNames=new Set(),dexEntries=[]
+ for(const e of apk.entries.values()) {
+  if(nativeFile(e.name))abiNames.add(e.name.split('/')[1])
+  if(includeDex&&dexFile(e.name))dexEntries.push(e)
+ }
+ const abis=[...abiNames]
+ return {path:apk.path,size:apk.size,sha256,manifest,manifestError,binaryManifestError,
+  abis:abis.slice(0,64),abisPartial:abis.length>64,files:apk.entries.size,
+  ...(includeDex?await dexOverview(apk,dexEntries):{})}
 }
 async function inspectWithAapt(ctx,apk) {
   const data=await ctx.apkInspect(apk.path)
-  const tree=data.manifestTree?.output||''
+  ensure(data?.packageName,'No package name in aapt2 report')
+  const tree=(data.manifestTree?.output||'').slice(0,262144)
   const components=[]
   let tag
   for(const line of tree.split('\n')) {
@@ -235,8 +311,8 @@ async function inspectWithAapt(ctx,apk) {
    if(name){components.push(tag+' '+name[1].slice(0,256));tag=null}
   }
   return {source:'aapt2',...Object.fromEntries(fields.map(k=>[k,data[k]==null?null:String(data[k]).slice(0,512)])),
-   permissions:(data.permissions||[]).slice(0,256).map(p=>p.slice(0,256)),components,
-   partial:!tree||tree.startsWith('[xmltree unavailable]')||!!data.manifestTree?.truncated||!!data.badging?.truncated||data.permissions?.length>256}
+   permissions:(data.permissions||[]).slice(0,256).map(p=>p.slice(0,256)),components:components.slice(0,256),
+   partial:components.length>256||!tree||tree.length>=262144||tree.startsWith('[xmltree unavailable]')||!!data.manifestTree?.truncated||!!data.badging?.truncated||data.permissions?.length>256}
 }
 function fileInfo({name,packed,size,crc}) {return {name,packed,size,crc32:crc.toString(16).padStart(8,'0')}}
 function difference(a,b){
@@ -245,26 +321,99 @@ function difference(a,b){
 }
 function diffManifest(a,b) {
  if(!a||!b)return {available:false}
- return {available:true,partial:a.partial||b.partial,fields:Object.fromEntries(fields.filter(k=>a[k]!==b[k]).map(k=>[k,{before:a[k],after:b[k]}])),
+ return {available:true,partial:a.partial||b.partial||a.source!==b.source,fields:Object.fromEntries(fields.filter(k=>a[k]!==b[k]).map(k=>[k,{before:a[k],after:b[k]}])),
   permissions:difference(a.permissions,b.permissions),components:difference(a.components,b.components)}
 }
+function resourceKind(name) {
+ if(name==='resources.arsc')return name
+ if(name.startsWith('assets/'))return 'assets'
+ if(!name.startsWith('res/'))return null
+ // Keep configuration qualifiers together, e.g. layout and layout-v21.
+ const kind=name.match(/^res\/([a-zA-Z0-9_]+)(?:-[^/]*)?\/./)?.[1]
+ return kind?'res/'+kind:'res/other'
+}
 function delta(first,second,a){
- const groups=new Map(),changes=[]
- for(const name of new Set([...first.entries.keys(),...second.entries.keys()])) {
-  const x=first.entries.get(name),y=second.entries.get(name)
+ const groups=new Map(),abis=new Map(),resources=new Map(),changes=[]
+ const counts={added:0,removed:0,changed:0}
+ function visit(name,x,y) {
   const sizeDelta=(y?.size||0)-(x?.size||0),packedDelta=(y?.packed||0)-(x?.packed||0)
-  if(!sizeDelta&&!packedDelta&&x?.crc===y?.crc&&x?.method===y?.method)continue
-  const group=name.includes('/')?name.split('/')[0]+'/':'(root)'
-  const row=groups.get(group)||{group,sizeDelta:0,packedDelta:0}
-  row.sizeDelta+=sizeDelta
-  row.packedDelta+=packedDelta
-  groups.set(group,row)
-  changes.push({name,status:!x?'added':!y?'removed':'changed',sizeDelta,packedDelta})
+  if(!sizeDelta&&!packedDelta&&x?.crc===y?.crc&&x?.method===y?.method)return
+  const status=!x?'added':!y?'removed':'changed'
+  counts[status]++
+  function add(map,group) {
+   const row=map.get(group)||{group,added:0,removed:0,changed:0,fileDelta:0,sizeDelta:0,packedDelta:0}
+   row.sizeDelta+=sizeDelta
+   row.packedDelta+=packedDelta
+   row[status]++
+   row.fileDelta=row.added-row.removed
+   map.set(group,row)
+  }
+  const slash=name.indexOf('/')
+  add(groups,slash>=0?name.slice(0,slash+1):'(root)')
+  if(nativeFile(name))add(abis,name.split('/')[1])
+  const kind=resourceKind(name)
+  if(kind&&!name.endsWith('/'))add(resources,kind)
+  changes.push({name,status,sizeDelta,packedDelta})
  }
- const bySize=(x,y)=>Math.abs(y.packedDelta)-Math.abs(x.packedDelta)||(x.name||x.group).localeCompare(y.name||y.group)
+ // Avoid materializing a union of two large central directories.
+ for(const [name,x] of first.entries)visit(name,x,second.entries.get(name))
+ for(const [name,y] of second.entries)if(!first.entries.has(name))visit(name,null,y)
+ const bySize=(x,y)=>Math.abs(y.packedDelta)-Math.abs(x.packedDelta)||Math.abs(y.sizeDelta)-Math.abs(x.sizeDelta)||
+  (x.name||x.group).localeCompare(y.name||y.group)
  const directories=[...groups.values()].sort(bySize)
- return {entries:paged(changes.sort(bySize),a),directories:directories.slice(0,64),directoryCount:directories.length,
+ return {entries:paged(changes.sort(bySize),a),counts,directories:directories.slice(0,64),directoryCount:directories.length,
+  abiDeltas:[...abis.values()].sort(bySize).slice(0,64),abiCount:abis.size,
+  resourceDeltas:[...resources.values()].sort(bySize).slice(0,64),resourceCount:resources.size,
   overheadDelta:second.size-first.size-directories.reduce((s,d)=>s+d.packedDelta,0)}
+}
+function splitConsistency(base,splits) {
+ // index=0 is the primary archive. Positive indices match split selection order.
+ const issues=[],names=new Set()
+ let unknown=false,failed=false
+ function issue(index,code,split,definite=true) {
+  if(definite)failed=true
+  else unknown=true
+  if(issues.length<64)issues.push({index,code,split})
+ }
+ if(base?.split)issue(0,'expected_base',base.split)
+ else if(!splits.length)return {status:'single',issues}
+ if(!base||base.source!=='binary-xml'||base.partial)issue(0,'incomplete_manifest',undefined,false)
+ for(const [i,row] of splits.entries()) {
+  if(row.duplicateOf)issue(i+1,'duplicate_archive',row.split)
+  if(!row.complete)issue(i+1,'incomplete_manifest',row.split,false)
+  if(row.matchesBase===false)issue(i+1,'package_or_version_mismatch',row.split)
+  if(row.matchesBase==null)issue(i+1,'unknown_identity',row.split,false)
+  if(!row.split) {
+   if(row.complete)issue(i+1,'missing_split_name')
+  }else if(names.has(row.split))issue(i+1,'duplicate_split_name',row.split)
+  else names.add(row.split)
+ }
+ // An unreadable member could provide a missing dependency. Preserve uncertainty.
+ const allNamed=splits.every(row=>row.complete&&row.split)
+ const rows=[base,...splits],edges=new Map()
+ for(const [index,row] of rows.entries()) {
+  const targets=[]
+  for(const name of new Set([row?.configForSplit,...(row?.usesSplits||[])])) {
+   if(!name)continue
+   if(name===row.split)issue(index,'self_dependency',name)
+   else if(!names.has(name))issue(index,'missing_dependency',name,allNamed)
+   else targets.push(name)
+  }
+  if(row?.split)edges.set(row.split,{index,targets})
+ }
+ // At most 24 splits. Check cycles without retaining all paths.
+ const visiting=new Set(),done=new Set()
+ function visit(name) {
+  if(done.has(name))return
+  const {index,targets}=edges.get(name)
+  if(visiting.has(name)){issue(index,'dependency_cycle',name);return}
+  visiting.add(name)
+  for(const target of targets)visit(target)
+  visiting.delete(name)
+  done.add(name)
+ }
+ for(const name of names)visit(name)
+ return {status:failed?'inconsistent':unknown?'unknown':'consistent',issues}
 }
 async function caseReport(ctx,apk,a) {
  const base=await inspect(ctx,apk),splits=[],seen=new Map([[base.sha256,base.path]])
@@ -273,17 +422,21 @@ async function caseReport(ctx,apk,a) {
   const split=await withApk(ctx,part,async other=>{
    totalBytes+=other.size
    ensure(totalBytes<=1536*MiB,'Split set exceeds 1.5 GiB')
-   return inspect(ctx,other)
+   return inspect(ctx,other,false)
   })
   const {sha256,path,size,manifest,manifestError,abis}=split
   const known=base.manifest?.packageName&&manifest?.packageName&&base.manifest?.versionCode&&manifest.versionCode
-  splits.push({sha256,path,size,abis,packageName:manifest?.packageName,versionCode:manifest?.versionCode,manifestError,
-   matchesBase:known?base.manifest.packageName===manifest.packageName&&base.manifest.versionCode===manifest.versionCode:null,
-   duplicateOf:seen.get(sha256)??null})
+  const matchesBase=known?base.manifest.packageName===manifest.packageName&&base.manifest.versionCode===manifest.versionCode&&
+    (base.manifest.versionCodeMajor??'0')===(manifest.versionCodeMajor??'0'):null
+  splits.push({sha256,path,size,abis,packageName:manifest?.packageName,versionCode:manifest?.versionCode,
+   versionCodeMajor:manifest?.versionCodeMajor,manifestError,split:manifest?.split,configForSplit:manifest?.configForSplit,
+   usesSplits:manifest?.usesSplits?.slice(0,16),
+   complete:manifest?.source==='binary-xml'&&!manifest.partial&&manifest.usesSplits.length<=16,
+   matchesBase,duplicateOf:seen.get(sha256)??null})
   if(!seen.has(sha256))seen.set(sha256,path)
  }
  const entries=paged([...apk.entries.values()].filter(e=>match(e.name,a.query)),a)
- return {...base,splits,uniqueSamples:seen.size,entries:{...entries,items:entries.items.map(fileInfo)}}
+ return {...base,splits,splitCheck:splitConsistency(base.manifest,splits),uniqueSamples:seen.size,entries:{...entries,items:entries.items.map(fileInfo)}}
 }
 async function invoke(ctx,bin,argv,opts={}) {
  try {
@@ -327,20 +480,27 @@ async function resources(ctx,apk,a) {
 
 // DEX method_ids include references to external classes. Only an encoded
 // method in class_data with code_off != 0 actually supplies executable code.
-function dexReader(data) {
+function dexHeader(data,length=data.length) {
  const version=data.toString('ascii',4,7)
  ensure(data.length>=112&&/^dex\n03[5789]\x00$|^dex\n040\x00$/.test(data.toString('latin1',0,8)),
   'Unsupported DEX header (expected standalone DEX 035–040)')
  const word=i=>u32(data,i)
- const half=i=>u16(data,i)
- ensure(word(32)===data.length&&word(36)===112&&word(40)===0x12345678,'Invalid DEX header')
+ ensure(word(32)===length&&word(36)===112&&word(40)===0x12345678,'Invalid DEX header')
  function table(i,width,max) {
   const count=word(i),start=word(i+4)
-  ensure(count<=max&&(!count||start>=112)&&start+count*width<=data.length,'Invalid DEX table')
+  ensure(count<=max&&(!count?start===0:start>=112&&start%4===0)&&start+count*width<=length,'Invalid DEX table')
   return {count,at(n){ensure(n<count,'Invalid DEX index');return start+n*width}}
  }
  const strings=table(56,4,2000000),types=table(64,4,65536),protos=table(72,12,65536)
  const methods=table(88,8,65536),classes=table(96,32,65536)
+ table(80,8,65536)
+ ensure(classes.count<=types.count,'Invalid DEX class count')
+ return {version,strings,types,protos,methods,classes}
+}
+function dexReader(data) {
+ const {version,strings,types,protos,methods,classes}=dexHeader(data)
+ const word=i=>u32(data,i)
+ const half=i=>u16(data,i)
  function leb(cursor) {
   let n=0
   for(let j=0;j<5;j++) {
@@ -616,7 +776,7 @@ export async function apkLabCall(name,input,ctx) {
    case 'apk_case':return caseReport(ctx,apk,a)
    case 'apk_delta':return withApk(ctx,a.otherPath,async other=>{
     const before=await inspect(ctx,apk),after=await inspect(ctx,other)
-    return {before,after,sizeDelta:other.size-apk.size,manifest:diffManifest(before.manifest,after.manifest),...delta(apk,other,a)}
+    return {before,after,dexDelta:compareDex(before.dexSummary,after.dexSummary),sizeDelta:other.size-apk.size,manifest:diffManifest(before.manifest,after.manifest),...delta(apk,other,a)}
    })
    case 'apk_signing':return signing(ctx,apk,a)
    case 'apk_resources':return resources(ctx,apk,a)

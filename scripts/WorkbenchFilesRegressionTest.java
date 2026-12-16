@@ -60,6 +60,32 @@ public final class WorkbenchFilesRegressionTest {
     } catch (java.io.InterruptedIOException expected) {
       Thread.interrupted();
     }
+    String summary = "DSH 测试样本\nA.apk → B.apk\nΔ +128 B";
+    String first = WorkbenchFiles.exportSummary(root.toFile(), summary);
+    String second = WorkbenchFiles.exportSummary(root.toFile(), "next");
+    check(!first.equals(second) && first.startsWith("dsh-report-") && first.endsWith(".txt"));
+    check(Files.readString(root.resolve(first)).equals(summary));
+    check(Files.readString(root.resolve(second)).equals("next"));
+    try {
+      WorkbenchFiles.exportSummary(root.resolve("outside").toFile(), "should not write");
+      throw new AssertionError("export escaped workspace");
+    } catch (IOException expected) {}
+    try {
+      WorkbenchFiles.exportSummary(root.toFile(), "x".repeat(65537));
+      throw new AssertionError("oversize export accepted");
+    } catch (IOException expected) {}
+    Thread.currentThread().interrupt();
+    try {
+      WorkbenchFiles.exportSummary(root.toFile(), "cancelled");
+      throw new AssertionError("export ignored cancellation");
+    } catch (java.io.InterruptedIOException expected) {
+      Thread.interrupted();
+    }
+    try (var files = Files.list(root)) {
+      check(files.filter(f -> f.getFileName().toString().contains("dsh-report-")).count() == 2);
+    }
+    try (var files = Files.list(sibling)) { check(files.count() == 1); }
+    System.out.println("Workbench report isolation, UTF-8, cancellation and exclusive writes OK");
     System.out.println("Workbench file filtering, scope, replacement, paging and cancellation OK");
   }
 }

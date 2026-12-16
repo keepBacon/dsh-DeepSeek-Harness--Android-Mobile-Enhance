@@ -23,7 +23,7 @@ import { traceLabTools, traceLabCall } from './dsh-trace-lab.mjs'
 import { mcpLabTools, mcpLabCall, mcpLabRequest } from './dsh-mcp-lab.mjs'
 import { browserTools, browserCall } from './dsh-lab-browser.mjs'
 import { projectTools, projectCall } from './dsh-lab-project.mjs'
-import { coreTools, coreCall, analysisQueue, boundedAnalysis, nativeRequest, readStatus } from './dsh-lab-core.mjs'
+import { coreTools, coreCall, trackedAnalyses, boundedAnalysis, nativeRequest, readStatus } from './dsh-lab-core.mjs'
 import { readWebPage, readPageTool } from './dsh-web-page-reader.mjs'
 import { createRequire } from 'node:module'
 import { dirname, resolve, basename } from 'node:path'
@@ -157,7 +157,7 @@ async function runProcess(command,args=[],opts={}){
  const timeoutMs=int(opts.timeoutMs,10000,100,60000)
  const maxOutput=int(opts.maxOutputBytes,MAX_OUTPUT,1024,MAX_COMMAND_OUTPUT)
  const env=opts.env||process.env
- return devRun(bin,argv,{cwd,env,timeoutMs,maxOutputBytes:maxOutput})
+ return devRun(bin,argv,{cwd,env,timeoutMs,maxOutputBytes:maxOutput,signal:opts.signal})
 }
 async function runStrict(bin,args,opts={}){const r=await runProcess(bin,args,opts);if(r.timedOut)throw new Error(bin+' timed out');if(r.exitCode!==0)throw new Error(bin+' failed ('+r.exitCode+'): '+(r.stderr||r.stdout||'unknown error').slice(0,MAX_OUTPUT));return(r.stdout+(r.stderr?'\n[stderr]\n'+r.stderr:'')).trim()}
 
@@ -422,19 +422,21 @@ async function basicDefinitions(){
  return basicPromise
 }
 let compact=false
-const enqueueAnalysis=analysisQueue()
+const analyses=trackedAnalyses()
 function labContext(basicTools=[],signal){
- return {tools,basicTools,compact,routable,call:(name,args)=>call(name,args,signal),runProcess,checkedPath,apkInspect:path=>call('apk_inspect',{path})}
+ return {tools,basicTools,compact,routable,analyses,call:(name,args)=>call(name,args,signal),
+  runProcess:(bin,argv,opts)=>runProcess(bin,argv,{...opts,signal}),checkedPath,
+  apkInspect:path=>call('apk_inspect',{path},signal)}
 }
 async function call(name,a={},signal){
  if(routable.has(name)){
   const handler=apkLabTools.some(t=>t.name===name)?apkLabCall:traceLabCall
-  return enqueueAnalysis(()=>handler(name,a,labContext()),signal)
+  return analyses.run(name,local=>handler(name,a,labContext([],local)),signal)
  }
- if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route'].includes(name)?await basicDefinitions():[],signal))
+ if(coreTools.some(t=>t.name===name))return coreCall(name,a,labContext(['catalog_search','tool_route','mcp_schema_budget'].includes(name)?await basicDefinitions():[],signal))
  if(mcpLabTools.some(t=>t.name===name))return mcpLabCall(name,a,labContext(await basicDefinitions()))
  if(projectTools.some(t=>t.name===name))return projectCall(name,a,labContext())
- if(browserTools.some(t=>t.name===name))return browserCall(name,a)
+ if(browserTools.some(t=>t.name===name))return browserCall(name,a,undefined,signal)
  if(isDevPlanTool(name))return devPlanCall(name,a)
  if(isProjectFileTool(name))return projectFileCall(name,a)
  if(isProjectBuildTool(name))return projectBuildCall(name,a)

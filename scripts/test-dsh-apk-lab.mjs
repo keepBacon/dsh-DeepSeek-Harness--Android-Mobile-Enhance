@@ -37,7 +37,7 @@ function zip(entries) {
 }
 
 // UTF-8 and UTF-16 string pool variants plus typed integer SDK attributes.
-function binaryXml(utf8) {
+function binaryXml(utf8,root={},uses=[],extra=0) {
  const strings=[],nodes=[]
  function id(s) {
   if(!strings.includes(s))strings.push(s)
@@ -62,7 +62,9 @@ function binaryXml(utf8) {
   const end=chunk(259,24)
   w(end,16,0xffffffff);w(end,20,id(tag));nodes.push(end)
  }
- node('manifest',{package:'io.demo',versionCode:123},()=>{
+ node('manifest',{package:'io.demo',versionCode:123,...root},()=>{
+  for(const name of uses)node('uses-split',{name})
+  for(let i=0;i<extra;i++)node('uses-permission',{name:'demo.permission.'+i})
   node('uses-sdk',{minSdkVersion:23,targetSdkVersion:35})
   node('uses-permission',{name:'android.permission.INTERNET'})
   node('application',{label:'调试版'},()=>{
@@ -156,6 +158,16 @@ try {
  assert.equal(sample.splits[1].duplicateOf,base)
  assert.equal(sample.uniqueSamples,2)
  assert.equal(sample.dex.length,2)
+ assert.equal(sample.dexSummary.classes,2)
+ assert.equal(sample.dexSummary.methodReferences,2)
+ assert.equal(sample.dexSummary.read,2)
+ assert.equal(sample.dexSummary.partial,false)
+ assert.equal(sample.dex[0].version,'039')
+ assert.equal(sample.splitCheck.status,'inconsistent')
+ assert.ok(sample.splitCheck.issues.some(r=>r.code==='duplicate_archive'&&r.index===2))
+ assert.equal((await run('apk_case',{splits:[split]})).splitCheck.status,'unknown')
+ assert.match(sample.binaryManifestError,/binary XML/)
+
  assert.deepEqual(sample.abis,['arm64-v8a'])
  const offline=await run('apk_case',{}, {apkInspect(){throw Error('aapt2 missing')}})
  assert.equal(offline.manifest,null)
@@ -181,6 +193,97 @@ try {
  assert.equal(delta.entries.total,2)
  assert.equal(delta.directories[0].sizeDelta,2)
  assert.equal(delta.directories[0].packedDelta+delta.overheadDelta,delta.sizeDelta)
+ assert.equal(delta.dexDelta.files,0)
+ assert.equal(delta.dexDelta.classes,0)
+ assert.equal(delta.dexDelta.methodReferences,0)
+ assert.deepEqual(delta.counts,{added:1,removed:1,changed:0})
+ assert.equal(delta.abiDeltas.length,0)
+ assert.equal(delta.resourceDeltas[0].group,'assets')
+ assert.equal(delta.resourceDeltas[0].sizeDelta,2)
+ const build=async (name,xml,entries=[])=>{
+  const path=file(name+'.apk')
+  await writeFile(path,zip([['AndroidManifest.xml',xml],...entries]))
+  return path
+ }
+ const feature=await build('feature',binaryXml(true,{split:'feature.demo'}))
+ const config=await build('config',binaryXml(false,{split:'config.zh',configForSplit:'feature.demo'}))
+ const language=await build('lang',binaryXml(true,{split:'lang'},['feature.demo']))
+ const check=async (splits,path=file('binary.apk'))=>(await run('apk_case',{path,splits})).splitCheck
+ assert.equal((await check([])).status,'single')
+ assert.equal((await check([config,language,feature])).status,'consistent')
+ assert.equal((await check([config])).status,'inconsistent')
+ assert.ok((await check([language])).issues.some(r=>r.code==='missing_dependency'))
+ assert.equal((await run('apk_case',{path:file('binary.apk'),splits:[config,split]},{apkInspect:async()=>({})})).splitCheck.status,'unknown')
+ assert.equal((await check([],feature)).issues[0].code,'expected_base')
+ for(const [fields,code] of [
+  [{split:'feature.demo'},'duplicate_split_name'],
+  [{split:'other',versionCode:124},'package_or_version_mismatch'],
+  [{split:'other',versionCodeMajor:1},'package_or_version_mismatch'],
+  [{split:'other',package:'different'},'package_or_version_mismatch'],
+  [{split:'other',configForSplit:'other'},'self_dependency'],
+  [{},'missing_split_name']
+ ]) {
+  const candidate=await build('candidate',binaryXml(false,fields))
+  const report=await check([feature,candidate])
+  assert.equal(report.status,'inconsistent')
+  assert.ok(report.issues.some(row=>row.index===2&&row.code===code))
+ }
+ const cycleA=await build('cycle-a',binaryXml(true,{split:'left'},['right']))
+ const cycleB=await build('cycle-b',binaryXml(false,{split:'right'},['left']))
+ const cycle=await check([cycleA,cycleB])
+ assert.equal(cycle.status,'inconsistent')
+ assert.ok(cycle.issues.some(r=>r.code==='dependency_cycle'))
+ const noManifest=await run('apk_case',{path:feature,splits:[config,language]})
+ assert.equal(noManifest.splitCheck.status,'inconsistent')
+ const hugeManifest=await build('many-permissions',binaryXml(true,{},[],300))
+ const capped=await run('apk_case',{path:hugeManifest})
+ assert.equal(capped.manifest.partial,true)
+ assert.equal(capped.manifest.permissions.length,256)
+ assert.equal((await check([feature],hugeManifest)).status,'unknown')
+ const noPackage=await run('apk_case',{}, {apkInspect:async()=>({})})
+ assert.equal(noPackage.manifest,null)
+ assert.match(noPackage.manifestError,/package name/)
+ const large=Buffer.alloc(6*1024*1024)
+ dex('Bigger').copy(large)
+ w(large,32,large.length)
+ const bigger=await build('bigger',binaryXml(true),[
+  ['classes.dex',large],
+  ['lib/x86_64/libextra.so',elf(),true],
+  ['res/layout/main.xml','layout2'],['res/layout-night/main.xml','layout2'],
+  ['res/drawable-zh-mdpi/icon.png','icon'],['resources.arsc','table']
+ ])
+ const changed=await run('apk_delta',{otherPath:bigger,offset:2,limit:1})
+ assert.equal(changed.entries.items.length,1)
+ assert.ok(changed.entries.total>=8)
+ assert.deepEqual(changed.abiDeltas.map(row=>[row.group,row.fileDelta,row.sizeDelta]).sort(),
+    [['arm64-v8a',-1,-400],['x86_64',1,400]])
+ assert.equal(changed.dexDelta.classes,-1)
+ assert.equal(changed.dexDelta.methodReferences,-1)
+ assert.equal(changed.dexDelta.sizeDelta,large.length-640)
+ assert.equal(changed.dexDelta.files,-1)
+ assert.equal(changed.after.dexSummary.read,1)
+ assert.equal(changed.after.dexSummary.partial,false)
+ const layout=changed.resourceDeltas.find(item=>item.group==='res/layout')
+ assert.deepEqual([layout.added,layout.removed,layout.changed,layout.fileDelta,layout.sizeDelta],[1,1,1,0,2])
+ assert.equal(changed.resourceDeltas.find(item=>item.group==='res/drawable').added,1)
+ assert.equal(changed.resourceDeltas.find(item=>item.group==='resources.arsc').sizeDelta,5)
+ assert.equal(changed.directories.reduce((sum,row)=>sum+row.packedDelta,0)+changed.overheadDelta,changed.sizeDelta)
+ const badHeader=dex('Corrupt')
+ w(badHeader,92,3000000)
+ const badDex=await build('corrupt',binaryXml(true),[['classes.dex',badHeader],['classes2.dex',dex('Good')]])
+ const incomplete=await run('apk_delta',{otherPath:badDex})
+ assert.equal(incomplete.dexDelta.classes,null)
+ assert.equal(incomplete.dexDelta.methodReferences,null)
+ assert.equal(incomplete.dexDelta.partial,true)
+ assert.equal(incomplete.after.dexSummary.read,1)
+ assert.match(incomplete.after.dex[0].error,/Invalid DEX table/)
+ const many=await build('many-dex',binaryXml(true),Array.from({length:65},(_,i)=>['classes'+(i?i+1:'')+'.dex',dex('Main'),true]))
+ const partial=await run('apk_case',{path:many})
+ assert.equal(partial.dexSummary.read,64)
+ assert.equal(partial.dexSummary.omitted,1)
+ assert.equal(partial.dexSummary.files,65)
+ assert.equal(partial.dexSummary.classes,null)
+ assert.equal(partial.dex.length,65)
  const signing=await run('apk_signing',{splits:[split],otherPath:other})
  assert.deepEqual(signing.comparisons.map(x=>x.sameSigners),[true,false])
  const missing={runProcess(){throw Error('missing executable')}}
@@ -240,11 +343,14 @@ try {
  const script=fileURLToPath(new URL('./dsh-mobile-toolbox-mcp.mjs',import.meta.url))
  const cli=(name,args)=>JSON.parse(execFileSync(process.execPath,[script,'--lab-request'],
   {cwd:folder,input:JSON.stringify({name,args}),encoding:'utf8',timeout:10000}))
+ const overview=cli('apk_delta',{path:base,otherPath:bigger,limit:1})
+ assert.equal(overview.data.dexDelta.classes,-1)
+ assert.equal(overview.data.abiCount,2)
  const indexed=cli('dex_index',{path:'base file.apk',limit:1})
  assert.equal(indexed.data.items[0].className,'demo.Main')
  const code=cli('apk_source_view',{path:base,...view,dex:'classes.dex',methodIndex:0})
  assert.deepEqual(code.data.codeUnits,['000e'])
  assert.match(cli('apk_case',{path:base,splits:[script]}).error,/outside current workspace/)
  assert.deepEqual(await readFile(base),original)
- console.log('[OK] APK laboratory: eight tools, split archive, DEX, native records, offline fallbacks, malformed inputs and cleanup')
+ console.log('[OK] APK laboratory: eight tools, manifest/split consistency, bounded DEX counters, ABI/resource deltas, native records, offline fallbacks, malformed inputs and cleanup')
 } finally {await rm(folder,{recursive:true,force:true})}
