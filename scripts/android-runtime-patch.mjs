@@ -211,6 +211,8 @@ const wanted = new Set([
   '@deepseek-ai/dsh-settings',
   '@deepseek-ai/dsh-permission-presets',
   '@deepseek-ai/dsh-llm-pi-ai',
+  '@deepseek-ai/dsh-plugin-manager',
+  '@deepseek-ai/dsh-llm-retry',
   '@deepseek-ai/dsh-client-modules',
   '@deepseek-ai/dsh-code-runtime-worker-thread',
   '@deepseek-ai/dsh-ptc-runtime-node',
@@ -559,15 +561,15 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     }
     const helper = fs.readFileSync(new URL('./dsh-android-plugin-update-preflight.mjs',
       import.meta.url), 'utf8').replace(/^export function /gm, 'function ')
-    txt = helper + '\n' + txt
+    txt = '// ' + marker + '\n' + helper + '\n' + txt
     txt = txt.replace(anchor, match => [
       'if (process.env.DSH_ANDROID_STANDALONE === "1" && namedSpecs(args).length > 0) {',
       '  const stale = androidUnchangedIncompatiblePlugins(beforeDependencies, installedBefore,',
       '    namedSpecs(args), parseInstallSpec, evaluatePluginCompatibility, exemptions);',
       '  for (const entry of stale) {',
       '    preflight.push("Installed " + entry.name + "@" + entry.version +',
-      '      " requires a different DSH runtime. Update that plugin to its DSH 0.2.2-compatible',
-      ' release before modifying other plugins; the existing node_modules was not changed.");',
+      '      " requires a different DSH runtime. Update that plugin to its DSH 0.2.2-compatible " +',
+      '      "release before modifying other plugins; the existing node_modules was not changed.");',
       '    incompatible.push(incompatiblePlugin(entry.issue));',
       '  }',
       '}',
@@ -576,7 +578,7 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     write(file, txt)
     checkPatchedJavaScript(file)
     return 'patched'
-  }, { requiredIfPresent: true })
+  }, { mandatory: true, requiredIfPresent: true })
 }
 
 // Keep Android plugin metadata lookups responsive under weak networks.
@@ -588,7 +590,7 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     write(file, patched)
     checkPatchedJavaScript(file)
     return 'patched'
-  }, { requiredIfPresent: true })
+  }, { mandatory: true, requiredIfPresent: true })
 }
 
 // Keep the upstream provider-selected retry budget and cancellation intact;
@@ -601,7 +603,7 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     write(file, patched)
     checkPatchedJavaScript(file)
     return 'patched'
-  }, { requiredIfPresent: true })
+  }, { mandatory: true, requiredIfPresent: true })
 }
 
 // DSH 0.1.5-rc.2's /plugins/?? combo route is unreliable when the package

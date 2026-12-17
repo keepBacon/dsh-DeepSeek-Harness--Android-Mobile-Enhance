@@ -18,6 +18,7 @@ REQUIRED_RUNTIME_PACKAGES = (
 # successful patch-script exit or the presence of a helper in the APK.
 NETWORK_COMPAT_BUNDLES = {
  'usr/lib/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js': (
+  b'DSH Android compat: preflight untouched incompatible plugins',
   b'DSH Android compat: bounded pnpm registry metadata queries',
   b'androidRegistryPolicy.flags', b'pnpm_config_fetch_timeout',
  ),

@@ -196,6 +196,7 @@ jobs:
           node scripts/test-android-network-route.mjs
           bash scripts/test-android-network-proxy-policy.sh
           node scripts/test-android-llm-retry-backoff.mjs
+          node scripts/test-android-network-runtime-patch.mjs
           node scripts/test-android-session-hardlink-022.mjs
           node scripts/test-android-fs-local-022.mjs
           node scripts/test-android-attachment-hardlink-022.mjs

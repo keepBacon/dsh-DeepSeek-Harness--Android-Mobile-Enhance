@@ -51,6 +51,7 @@ on:
       - 'scripts/android-llm-retry-backoff-patch.mjs'
       - 'scripts/test-android-llm-retry-backoff.mjs'
       - 'scripts/test-android-network-route.mjs'
+      - 'scripts/test-android-network-runtime-patch.mjs'
       - 'scripts/test-android-network-proxy-policy.sh'
       - 'scripts/android-subagent-model-routing-patch.mjs'
       - 'scripts/android-subagent-fork-model-patch.mjs'
@@ -122,6 +123,7 @@ jobs:
           node scripts/test-android-plugin-registry-network.mjs
           node scripts/test-android-network-route.mjs
           node scripts/test-android-llm-retry-backoff.mjs
+          node scripts/test-android-network-runtime-patch.mjs
           bash scripts/test-android-linker-bridge.sh
           python3 scripts/test-ci-termux-abi.py
           python3 scripts/test-upgrade-android-addons.py
