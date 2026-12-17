@@ -14,6 +14,28 @@ REQUIRED_RUNTIME_PACKAGES = (
 )
 
 
+# Require actual patched JavaScript in the shipped graph, not merely a
+# successful patch-script exit or the presence of a helper in the APK.
+NETWORK_COMPAT_BUNDLES = {
+ 'usr/lib/node_modules/@deepseek-ai/dsh-plugin-manager/lib/index.js': (
+  b'DSH Android compat: bounded pnpm registry metadata queries',
+  b'androidRegistryPolicy.flags', b'pnpm_config_fetch_timeout',
+ ),
+ 'usr/lib/node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js': (
+  b'DSH_ANDROID_TRANSIENT_BACKOFF_V1',
+  b'androidTransientDelay(delayMs, policy, failure, retry)',
+ ),
+}
+
+def verify_network_compat_bundle(path, content):
+ if path not in NETWORK_COMPAT_BUNDLES:
+  raise ValueError('unexpected network compatibility bundle: '+path)
+ for marker in NETWORK_COMPAT_BUNDLES[path]:
+  if marker not in content:
+   raise ValueError('missing Android network compatibility patch in '+path)
+ return True
+
+
 def verify_family_identity(family, bundled_family, installed, compat, install_lock_sha,
                            expected_version=None, expected_commit=None):
  """Read-only release provenance check over the *archived* runtime inventory."""
@@ -163,6 +185,7 @@ def validate(snapshot, lock, expected_version=None, expected_commit=None):
  entries=0
  verified_provider=0
  verified_renderer=0
+ verified_network=set()
  packaged_family=None
  installed={}
  python_shim_files={}
@@ -230,6 +253,11 @@ def validate(snapshot, lock, expected_version=None, expected_commit=None):
     if not re.search(r'\bDEFAULT_FETCH_MAX_OUTPUT_CHARS\s*=\s*400000\b',source):
      raise ValueError('unpatched web_fetch renderer default in '+name)
     verified_renderer+=1
+   if version=='0.2.2-rc.5' and name in NETWORK_COMPAT_BUNDLES:
+    if not member.isfile() or member.size>8*1024*1024 or name in verified_network:
+     raise ValueError('invalid or repeated archived network compatibility bundle: '+name)
+    verify_network_compat_bundle(name,f.extractfile(member).read())
+    verified_network.add(name)
    if name=='usr/bin/node' and member.isfile():
     h=f.extractfile(member).read(20)
     arch=len(h)>=20 and h[:4]==bytes.fromhex('7f454c46') and int.from_bytes(h[18:20],'little')==183
@@ -245,6 +273,8 @@ def validate(snapshot, lock, expected_version=None, expected_commit=None):
  if not any({'dsh_android_noexec.pth','dsh_android_subprocess.py'} <= names
             for names in python_shim_files.values()):
   raise ValueError('embedded Python .pth subprocess noexec adapter not packaged')
+ if version=='0.2.2-rc.5' and verified_network != set(NETWORK_COMPAT_BUNDLES):
+  raise ValueError('missing archived network compatibility bundles: '+str(sorted(set(NETWORK_COMPAT_BUNDLES)-verified_network)))
  if not arch: raise ValueError('node is not ARM64 ELF')
  if not pnpm_entrypoint: raise ValueError('pnpm JavaScript CLI entrypoint is missing')
  if not isinstance(npm_manifest,dict) or npm_manifest.get('name')!='npm':
@@ -262,7 +292,7 @@ def validate(snapshot, lock, expected_version=None, expected_commit=None):
  sha=hashlib.sha256()
  with snapshot.open('rb') as f:
   for block in iter(lambda:f.read(1024*1024),b''):sha.update(block)
- return dict(dsh_version=actual,runtime_sha256=sha.hexdigest(),archive_entries=entries,checked_paths=len(REQUIRED),verified_family_packages=checked_packages,dsh_source_commit=compat.get('dshSourceCommit'),npm_lock_sha256=install_lock_sha,verified_web_fetch_providers=verified_provider,verified_web_fetch_renderers=verified_renderer,verification='archive-only; Android execution not tested')
+ return dict(dsh_version=actual,runtime_sha256=sha.hexdigest(),archive_entries=entries,checked_paths=len(REQUIRED),verified_family_packages=checked_packages,dsh_source_commit=compat.get('dshSourceCommit'),npm_lock_sha256=install_lock_sha,verified_web_fetch_providers=verified_provider,verified_web_fetch_renderers=verified_renderer,verified_network_compat_bundles=len(verified_network),verification='archive-only; Android execution not tested')
 if __name__=='__main__':
  p=argparse.ArgumentParser()
  p.add_argument('--snapshot',type=pathlib.Path,required=True)

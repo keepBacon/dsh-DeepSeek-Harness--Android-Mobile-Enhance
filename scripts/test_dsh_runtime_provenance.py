@@ -98,6 +98,18 @@ class ReleaseProvenanceContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source commit differs"):
             self.check(family, installed, compat)
 
+    def test_network_patches_must_exist_in_actual_runtime_bundles(self):
+        for path, markers in runtime.NETWORK_COMPAT_BUNDLES.items():
+            self.assertTrue(runtime.verify_network_compat_bundle(path, b"\n".join(markers)))
+            for marker in markers:
+                with self.subTest(path=path, marker=marker):
+                    with self.assertRaisesRegex(ValueError, "missing Android network compatibility patch"):
+                        runtime.verify_network_compat_bundle(path, b"\n".join(m for m in markers if m != marker))
+        source = (Path(__file__).parent / "ci-assemble-github-runtime.py").read_text()
+        selection = next(line for line in source.splitlines() if '"DSH_COMPAT_ONLY_PACKAGES":' in line)
+        for package in ("@deepseek-ai/dsh-plugin-manager,", "@deepseek-ai/dsh-llm-retry,"):
+            self.assertIn(package, selection)
+
     def test_apk_marker_uses_version_sha_and_version_name(self):
         marker = "app=0.1.2\ndsh=" + VERSION + "\nsha256=" + SHA + "\n"
         apk.verify_version_marker(marker, SHA, VERSION, "0.1.2")
