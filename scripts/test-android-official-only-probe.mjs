@@ -15,7 +15,7 @@ assert.match(state,/putBoolean\(OFFICIAL_ONLY_DIAGNOSTIC, enabled\)\.commit\(\)/
 assert.match(start,/val officialProbe = !safeMode && ShellState\.officialOnlyDiagnosticEnabled\(context\)/)
 assert.match(start,/else if \(officialProbe\) prepareOfficialOnlyDiagnosticProfile\(\) else null/)
 assert.match(start,/mcpConfigManager\.ensureRuntimePatch\(safeMode \|\| officialProbe \|\| noMcpDiagnostic\)/)
-assert.match(start,/engineEnv\(preload, isolatedSafeHome = safeMode\)/)
+assert.match(start,/engineEnv\(preload, isolatedSafeHome = safeMode, networkRoute = networkRoute\)/)
 assert.match(start,/if \(!safeMode && !officialProbe && !skipPrebootCompat\)/)
 assert.match(prep,/File\(ensureDshDataHome\(\), "profiles\/\$name"\)/)
 assert.match(prep,/android-official-probe-web-20261113/)
