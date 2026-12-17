@@ -68,7 +68,7 @@ jobs:
           # runtime rebuild. Keep the 0.1.5-specific contract tests separate.
           mkdir -p "$RUNNER_TEMP/dsh-android-sandbox/usr/lib"
           ln -s "$RUNNER_TEMP/dsh-graph/node_modules" "$RUNNER_TEMP/dsh-android-sandbox/usr/lib/node_modules"
-          compat_packages=@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex
+          compat_packages=@deepseek-ai/dsh-plugin-manager,@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex
           DSH_TARGET_VERSION=0.2.2-rc.5 \
           DSH_COMPAT_ONLY_PACKAGES="$compat_packages" \
             node "$GITHUB_WORKSPACE/scripts/android-runtime-patch.mjs" "$RUNNER_TEMP/dsh-android-sandbox/usr"
@@ -192,6 +192,7 @@ jobs:
           node scripts/test-android-engine-service-threading.mjs
           node scripts/test-android-upgrade-recovery-022.mjs
           node scripts/test-android-plugin-upgrade-preflight.mjs
+          node scripts/test-android-plugin-registry-network.mjs
           node scripts/test-android-session-hardlink-022.mjs
           node scripts/test-android-fs-local-022.mjs
           node scripts/test-android-attachment-hardlink-022.mjs

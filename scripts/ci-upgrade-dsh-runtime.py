@@ -269,6 +269,13 @@ def install_release(stage, work, repo):
          "--include=peer","--strict-peer-deps=false"],cwd=work)
     cmd(["node",repo / "scripts/dsh-runtime-family.mjs","verify-installed",
          family,work/"node_modules",VERSION])
+    # The registry retry policy must work with the exact shipped pnpm,
+    # not just a JS fixture. This test only uses a loopback HTTP server.
+    pnpm_command = work / "node_modules/.bin/pnpm"
+    if not pnpm_command.is_file():
+        raise ValueError("locked pnpm executable missing")
+    cmd(["node", repo / "scripts/test-android-plugin-registry-network.mjs", "--real-pnpm"],
+        env={**os.environ, "DSH_TEST_PNPM": str(pnpm_command.resolve())})
     module_root = stage / "usr/lib/node_modules"
     if not (module_root / "@deepseek-ai/dsh/package.json").is_file():
         raise ValueError("Android seed DSH module graph missing")

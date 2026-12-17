@@ -74,4 +74,21 @@ if /bin/sh "$bridge" "$TMP/workspace/not-elf" >/dev/null 2>&1; then
   echo '[FAIL] bridge must reject non-executable text' >&2
   exit 1
 fi
+# pnpm's installed shell wrapper would try to exec the private Node ELF.
+# The bridge must bypass the wrapper and preserve the child network env.
+mkdir -p "$TMP/usr/lib/node_modules/pnpm/bin"
+cp "$(command -v node)" "$TMP/usr/bin/node"
+printf '#!/bin/sh\nexit 71\n' > "$TMP/usr/bin/pnpm"
+cat > "$TMP/usr/lib/node_modules/pnpm/bin/pnpm.cjs" <<'JS'
+const assert = require('node:assert/strict')
+assert.deepEqual(process.argv.slice(2), ['view', 'argument with spaces', '--json'])
+assert.equal(process.env.DSH_ANDROID_STANDALONE, '1')
+assert.equal(process.env.pnpm_config_pm_on_fail, 'ignore')
+assert.equal(process.env.HTTPS_PROXY, 'http://proxy.example.invalid:8080')
+assert.equal(process.env.PATH, process.env.EXPECT_TEST_PATH)
+console.log('pnpm-linker-ok')
+JS
+out="$(DSH_ANDROID_STANDALONE=0 HTTPS_PROXY=http://proxy.example.invalid:8080 EXPECT_TEST_PATH="$PATH" /bin/sh "$bridge" pnpm view 'argument with spaces' --json)"
+test "$out" = pnpm-linker-ok
+grep -Fxq "$TMP/usr/bin/node" "$DSH_LINKER_PROBE_LOG"
 printf '%s\n' '[OK] app-private ELF + workspace ELF + legacy interpreter + argv boundaries'

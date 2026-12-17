@@ -46,6 +46,8 @@ on:
       - 'scripts/dsh-android-sandbox-runner.sh'
       - 'scripts/embed-termux-tools.sh'
       - 'scripts/android-runtime-patch.mjs'
+      - 'scripts/android-plugin-registry-patch.mjs'
+      - 'scripts/test-android-plugin-registry-network.mjs'
       - 'scripts/android-subagent-model-routing-patch.mjs'
       - 'scripts/android-subagent-fork-model-patch.mjs'
       - 'scripts/android-subagent-ui-presets-patch.mjs'
@@ -113,6 +115,8 @@ jobs:
       - name: Verify packaged MCP ESM import closure
         run: |
           python3 scripts/validate-ci-mobile-esm-closure.py
+          node scripts/test-android-plugin-registry-network.mjs
+          bash scripts/test-android-linker-bridge.sh
           python3 scripts/test-ci-termux-abi.py
           python3 scripts/test-upgrade-android-addons.py
           python3 scripts/test-android-compiler-qemu-runtime.py
@@ -188,7 +192,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=48
+          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=49
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -209,7 +213,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 48 \
+            --version-code 49 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.2.2-rc.5
       - name: Create and verify direct APK / distribution ZIP

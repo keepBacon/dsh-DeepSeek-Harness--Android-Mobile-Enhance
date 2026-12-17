@@ -15,6 +15,7 @@ import { guardSkillApply } from './safe-mode-skill-patch.mjs'
 import { patchSubagentModelRouting } from './android-subagent-model-routing-patch.mjs'
 import { patchSubagentForkModel } from './android-subagent-fork-model-patch.mjs'
 import { patchCodexSubagentLaunch } from './android-codex-subagent-launch-patch.mjs'
+import { patchPluginRegistryNetwork } from './android-plugin-registry-patch.mjs'
 import {
   patchSubagentBaseDelegation,
   patchSubagentForkPreset,
@@ -572,6 +573,18 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
       match,
     ].join('\n'))
     write(file, txt)
+    checkPatchedJavaScript(file)
+    return 'patched'
+  }, { requiredIfPresent: true })
+}
+
+// Keep Android plugin metadata lookups responsive under weak networks.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+  eachPackage('@deepseek-ai/dsh-plugin-manager', 'lib/index.js', file => {
+    const original = read(file)
+    const patched = patchPluginRegistryNetwork(original)
+    if (patched === original) return 'already'
+    write(file, patched)
     checkPatchedJavaScript(file)
     return 'patched'
   }, { requiredIfPresent: true })

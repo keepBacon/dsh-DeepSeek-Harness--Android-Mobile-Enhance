@@ -5,6 +5,7 @@ set -e
 # All built-in bridge helpers must be Android-system executables. The
 # application-private wrappers in the inherited PATH are not execve-able.
 # Do not let command substitutions such as printf resolve to wrappers/printf.
+original_path="${PATH:-}"
 PATH=/system/bin:/system/xbin
 export PATH
 [ "$#" -ge 1 ] || { echo DSH_ANDROID_EXEC_NO_COMMAND >&2; exit 125; }
@@ -32,6 +33,42 @@ case "$target" in
 esac
 head_cmd="${DSH_ANDROID_HEAD:-/system/bin/head}"
 linker="${DSH_ANDROID_LINKER64:-/system/bin/linker64}"
+# The bundled pnpm wrapper may itself exec the app-private Node ELF.
+# Skip that second execve entirely, including when pnpm is invoked by
+# the Web plugin manager with a scrubbed child environment.  Keep the
+# original PATH and routing/auth/CA settings for pnpm and its children.
+case "$target" in
+  "$prefix/bin/pnpm"|"$prefix/bin/pnpx")
+    command_name="${target##*/}"
+    for entry in "$prefix/lib/node_modules/pnpm/bin/$command_name.cjs" \
+                 "$prefix/lib/node_modules/pnpm/bin/$command_name.mjs" \
+                 "$prefix/lib/node_modules/pnpm/bin/$command_name.js"; do
+      [ -f "$entry" ] || continue
+      [ -f "$prefix/bin/node" ] || { echo DSH_ANDROID_EXEC_NODE_MISSING >&2; exit 127; }
+      PATH="${original_path:-$prefix/bin:/system/bin:/system/xbin}"
+      export PATH
+      DSH_ANDROID_STANDALONE=1
+      export DSH_ANDROID_STANDALONE
+      preload="$prefix/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs"
+      if [ -z "${NODE_OPTIONS:-}" ] && [ -f "$preload" ]; then
+        NODE_OPTIONS="--require=$preload"
+        export NODE_OPTIONS
+      fi
+      # pnpm 11 can download another manager before a metadata command if
+      # a preserved profile pins an older version. Read-only queries use
+      # the shipped manager; leave explicit installs and other commands alone.
+      if [ "$command_name" = pnpm ]; then
+        case "${1:-}:${2:-}:${3:-}" in
+          view:*|config:get:registry)
+            pnpm_config_pm_on_fail=ignore
+            export pnpm_config_pm_on_fail
+            ;;
+        esac
+      fi
+      exec "$linker" "$prefix/bin/node" "$entry" "$@"
+    done
+    ;;
+esac
 magic="$("$head_cmd" -c 4 "$target" 2>/dev/null || true)"
 case "$magic" in
   "$(printf '\177ELF')"*)
