@@ -11,7 +11,15 @@ const MARKER = '// DSH Android compat: literal RELAY_DEFAULT_URL hoisted'
 const PACKAGES = ['dsh-codex-subscription', 'dsh-codex-subscription-en', '@mamdouh-aboammar/dsh-codex-subscription']
 const digest = text => createHash('sha256').update(text).digest('hex')
 function syntaxOK(text) {
-  const r = spawnSync(process.execPath, ['--input-type=module', '--check'], {
+  let command = process.execPath
+  let args = ['--input-type=module', '--check']
+  if (process.env.DSH_ANDROID_STANDALONE === '1') {
+    const prefix = process.env.TERMUX__PREFIX || process.env.PREFIX || ''
+    if (!/^\/data\/(?:data|user\/\d+)\/[^/]+\/files\/usr\/?$/.test(prefix)) return false
+    command = '/system/bin/linker64'
+    args = [prefix.replace(/\/+$/, '') + '/bin/node', ...args]
+  }
+  const r = spawnSync(command, args, {
     input: text, encoding: 'utf8', timeout: 5000, maxBuffer: 1048576
   })
   return r.status === 0 && !r.error
@@ -60,6 +68,7 @@ async function repair(home) {
       try {
         await writeFile(temp,attempt.updated,{flag:'wx',mode:0o600})
         await chmod(temp,(await stat(target)).mode & 0o777)
+        if(digest(await readFile(target,'utf8')) !== sha) throw Error('plugin changed during compatibility check')
         await rename(temp,target)
       } catch(e) {
         await rm(temp,{force:true}).catch(()=>{})

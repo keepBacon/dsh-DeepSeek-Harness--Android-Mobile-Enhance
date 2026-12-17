@@ -16,6 +16,7 @@ import { patchSubagentModelRouting } from './android-subagent-model-routing-patc
 import { patchSubagentForkModel } from './android-subagent-fork-model-patch.mjs'
 import { patchCodexSubagentLaunch } from './android-codex-subagent-launch-patch.mjs'
 import { patchPluginRegistryNetwork } from './android-plugin-registry-patch.mjs'
+import { patchAndroidLlmRetryBackoff } from './android-llm-retry-backoff-patch.mjs'
 import {
   patchSubagentBaseDelegation,
   patchSubagentForkPreset,
@@ -583,6 +584,19 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
   eachPackage('@deepseek-ai/dsh-plugin-manager', 'lib/index.js', file => {
     const original = read(file)
     const patched = patchPluginRegistryNetwork(original)
+    if (patched === original) return 'already'
+    write(file, patched)
+    checkPatchedJavaScript(file)
+    return 'patched'
+  }, { requiredIfPresent: true })
+}
+
+// Keep the upstream provider-selected retry budget and cancellation intact;
+// only smooth existing transient retries on Android.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+  eachPackage('@deepseek-ai/dsh-llm-retry', 'lib/index.js', file => {
+    const original = read(file)
+    const patched = patchAndroidLlmRetryBackoff(original)
     if (patched === original) return 'already'
     write(file, patched)
     checkPatchedJavaScript(file)

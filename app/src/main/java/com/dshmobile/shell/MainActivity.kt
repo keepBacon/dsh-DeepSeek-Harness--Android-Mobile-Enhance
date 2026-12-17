@@ -3057,6 +3057,30 @@ class MainActivity : ComponentActivity() {
                   }
                 }
               } else if (result.view === 'network') {
+                const route = result.route || {};
+                const routeLabels = {
+                  'android-static': '继承 Android 系统 HTTP 代理',
+                  'inherited': '保留已有代理环境',
+                  'pac': '系统 PAC 代理（Node 无法直接解析）',
+                  'system-route': '使用 Android 默认网络路由'
+                };
+                addStructuredCard('引擎网络', (route.vpn ? '检测到本应用默认 VPN 路由 · ' : '未检测到本应用默认 VPN 路由 · ')
+                  + (routeLabels[route.proxyMode] || '未知路由'), route.connected ? (route.validated ? '已验证联网' : '网络未验证') : '未连接');
+                if (route.changedSinceLaunch) {
+                  addStructuredCard('网络已变化', '保存当前任务后重启引擎，应用当前代理设置；不会自动中断会话。', '建议重启');
+                }
+                const probeLabels = {
+                  'openai-api': 'OpenAI 公共 API',
+                  'chatgpt-web': 'ChatGPT 公开网页',
+                  'npm-registry': 'npm 安装源',
+                  'network': '连接自检'
+                };
+                for (const probe of result.publicConnectivity || []) {
+                  const state = probe.reachable
+                    ? 'HTTP ' + String(probe.httpStatus) + ' · ' + String(probe.elapsedMs || 0) + 'ms；仅表示网络可达，非登录或额度验证'
+                    : (probe.error || '连接失败');
+                  addStructuredCard(probeLabels[probe.id] || '连接自检', state, probe.reachable ? 'HTTPS 可达' : '连接异常');
+                }
                 const dev = result.devServer || {};
                 if (dev.running) {
                   addStructuredCard('本地开发服务器', dev.url || '', '运行中');
@@ -3086,6 +3110,7 @@ class MainActivity : ComponentActivity() {
                   catalog.insertBefore(button, catalog.firstChild);
                 };
 
+                addNetworkAction('连接自检', () => runTool(activeTool, 'diagnose'));
                 if (dev.running && dev.url) {
                   addNetworkAction('在浏览器打开', () => {
                     try {

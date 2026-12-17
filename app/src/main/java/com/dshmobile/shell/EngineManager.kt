@@ -1,6 +1,8 @@
 package com.dshmobile.shell
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Environment
 import android.util.Log
 import android.webkit.WebSettings
@@ -292,7 +294,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         "processes" -> mobileProcessesSnapshot(workspacePath)
         "packages" -> mobilePackagesSnapshot(workspacePath)
         "git" -> mobileGitSnapshot(workspacePath)
-        "network" -> mobileNetworkSnapshot(workspacePath)
+        "network" -> mobileNetworkSnapshot(workspacePath, command.trim() == "diagnose")
         "network-service-start" -> startLocalDevServer(command, workspacePath)
         "network-service-stop" -> stopLocalDevServer()
         "system" -> mobileSystemSnapshot(workspacePath)
@@ -743,7 +745,82 @@ class EngineManager(private val context: Context, private val pickToken: String?
       .toString()
   }
 
-  private fun mobileNetworkSnapshot(workspacePath: String?): String {
+  private data class AndroidNetworkRoute(
+    val connected: Boolean, val validated: Boolean, val vpn: Boolean,
+    val proxyMode: String, val environment: Map<String, String>, val fingerprint: String,
+  ) {
+    fun summary(): JSONObject = JSONObject()
+      .put("connected", connected).put("validated", validated).put("vpn", vpn)
+      .put("proxyMode", proxyMode)
+      .put("changedSinceLaunch", ACTIVE_HOST_NETWORK_ROUTE.get()?.let { it != fingerprint } ?: false)
+  }
+
+  /** Query the app's actual default network; do not bind to another network
+   *  or discover other apps' proxies. Only the OS-configured static HTTP proxy
+   *  is inherited, and the user/OS's existing exclusions remain authoritative. */
+  private fun androidNetworkRoute(): AndroidNetworkRoute {
+    val manager = context.getSystemService(ConnectivityManager::class.java)
+    val network = try { manager?.activeNetwork } catch (_: Exception) { null }
+    val capabilities = try { network?.let { manager?.getNetworkCapabilities(it) } } catch (_: Exception) { null }
+    val proxy = try { manager?.defaultProxy } catch (_: Exception) { null }
+    val inherited = NetworkProxyPolicy.KEYS.mapNotNull { key ->
+      System.getenv(key)?.let { key to it }
+    }.toMap()
+    val pac = proxy?.pacFileUrl?.toString()?.isNotEmpty() == true
+    val host = proxy?.host
+    val port = proxy?.port ?: -1
+    val policy = NetworkProxyPolicy.environment(host, port, pac, proxy?.exclusionList?.toList() ?: emptyList(), inherited)
+    val mode = NetworkProxyPolicy.mode(host, port, pac, inherited)
+    // Fingerprint is process-local only; never print proxy addresses,
+    // exclusions, inherited credentials or the network handle.
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val routeKey = "${network?.networkHandle ?: 0}|$mode|${(inherited + policy).toSortedMap()}"
+    val fingerprint = digest.digest(routeKey.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    return AndroidNetworkRoute(network != null,
+      capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+      capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+      mode, policy, fingerprint)
+  }
+
+  /** Explicit, bounded, credential-free connection diagnostics.  Run under
+   *  the same embedded Node/CA/proxy settings as Host, not Android WebView. */
+  private fun runPublicNetworkProbe(route: AndroidNetworkRoute): JSONArray {
+    if (!NETWORK_PROBE_RUNNING.compareAndSet(false, true)) {
+      return JSONArray().put(JSONObject().put("id", "network").put("reachable", false).put("error", "PROBE_BUSY"))
+    }
+    var helper: File? = null
+    var log: File? = null
+    var process: Process? = null
+    return try {
+      val script = File.createTempFile("network-probe-", ".mjs", context.filesDir)
+      helper = script
+      context.assets.open("dsh-network-check.mjs").use { input -> script.outputStream().use { input.copyTo(it) } }
+      val output = File.createTempFile("network-probe-", ".log", context.filesDir)
+      log = output
+      val child = startWithArgsToFile(arrayOf(nodeBin.absolutePath, script.absolutePath, "--probe"),
+        engineEnv(preloadBin, networkRoute = route), output)
+      process = child
+      if (!child.waitFor(12, TimeUnit.SECONDS)) {
+        child.destroyForcibly()
+        JSONArray().put(JSONObject().put("id", "network").put("reachable", false).put("error", "PROBE_TIMEOUT"))
+      } else if (child.exitValue() != 0 || output.length() > 16384) {
+        JSONArray().put(JSONObject().put("id", "network").put("reachable", false).put("error", "PROBE_UNAVAILABLE"))
+      } else {
+        // Node can print a local CA warning before JSON. Never expose stderr.
+        val line = output.readLines().lastOrNull { it.trim().startsWith("[") }
+        JSONArray(line ?: "[]")
+      }
+    } catch (_: Exception) {
+      JSONArray().put(JSONObject().put("id", "network").put("reachable", false).put("error", "PROBE_UNAVAILABLE"))
+    } finally {
+      try { if (process?.isAlive == true) process?.destroyForcibly() } catch (_: Exception) {}
+      helper?.delete()
+      log?.delete()
+      NETWORK_PROBE_RUNNING.set(false)
+    }
+  }
+
+  private fun mobileNetworkSnapshot(workspacePath: String?, diagnose: Boolean = false): String {
     val raw = JSONObject(
       runMobileToolShell(
         "network",
@@ -809,8 +886,11 @@ class EngineManager(private val context: Context, private val pickToken: String?
       .put("url", if (alive && port > 0) "http://127.0.0.1:$port/" else "")
       .put("root", if (alive) DEV_SERVER_ROOT.get() else "")
 
+    val route = androidNetworkRoute()
     return raw
       .put("view", "network")
+      .put("route", route.summary())
+      .put("publicConnectivity", if (diagnose) runPublicNetworkProbe(route) else JSONArray())
       .put("interfaces", interfaces)
       .put("listeners", listeners)
       .put("count", listeners.length())
@@ -2046,7 +2126,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         return true
       }
       synchronized(PROCESS_LIFECYCLE_LOCK) {
-        if (ACTIVE_PROCESS.compareAndSet(active, null)) ACTIVE_PROCESS_MODE.set(null)
+        if (ACTIVE_PROCESS.compareAndSet(active, null)) { ACTIVE_PROCESS_MODE.set(null); ACTIVE_HOST_NETWORK_ROUTE.set(null) }
       }
     }
 
@@ -2106,7 +2186,8 @@ class EngineManager(private val context: Context, private val pickToken: String?
         "web", "--patch", mcpPatch.absolutePath, "--port", port.toString(), "--no-open",
       )
       engineLogFile.parentFile?.mkdirs()
-      val env = engineEnv(preload, isolatedSafeHome = safeMode).toMutableMap()
+      val networkRoute = androidNetworkRoute()
+      val env = engineEnv(preload, isolatedSafeHome = safeMode, networkRoute = networkRoute).toMutableMap()
       if (safeMode) env["DSH_ANDROID_SAFE_MODE"] = "1"
       // Serialize process launch with stop and reject any boot attempt that
       // was already in preflight when a stop was requested.
@@ -2127,6 +2208,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         // This records what actually spawned, not just the selected preference.
         val startedMode = selectedHostMode()
         ACTIVE_PROCESS_MODE.set(startedMode)
+        ACTIVE_HOST_NETWORK_ROUTE.set(networkRoute.fingerprint)
         try {
           lastLaunchedModeFile.writeText("mode=$startedMode epochMs=" + System.currentTimeMillis() + "\n")
         } catch (t: Throwable) {
@@ -2150,7 +2232,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
         }
         if (early) {
           val code = try { launched.exitValue() } catch (_: Throwable) { -1 }
-          if (ACTIVE_PROCESS.compareAndSet(launched, null)) ACTIVE_PROCESS_MODE.set(null)
+          if (ACTIVE_PROCESS.compareAndSet(launched, null)) { ACTIVE_PROCESS_MODE.set(null); ACTIVE_HOST_NETWORK_ROUTE.set(null) }
           if (engineProcess === launched) engineProcess = null
           LAST_START_ERROR = "DSH 引擎启动后立即退出（exit=$code）"
           val diag = engineDiagnostics(3500)
@@ -2226,7 +2308,8 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Environment used by the DSH web engine and bundled command-line tools. */
-  private fun engineEnv(preload: File = preloadBin, isolatedSafeHome: Boolean = false): Map<String, String> {
+  private fun engineEnv(preload: File = preloadBin, isolatedSafeHome: Boolean = false,
+    networkRoute: AndroidNetworkRoute = androidNetworkRoute()): Map<String, String> {
     File(homeDir, ".ssh").mkdirs()
     val xdgConfig = File(homeDir, ".config").apply { mkdirs() }
     val xdgData = File(homeDir, ".local/share").apply { mkdirs() }
@@ -2351,6 +2434,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
       env["GIT_SSH_VARIANT"] = "ssh"
       env["GIT_SSH_COMMAND"] = sshCommand(batchMode = true)
     }
+    // Respect the Android-configured proxy for Node's built-in fetch/http
+    // and third-party libraries which consume the standard proxy variables.
+    // Native VPN routing remains OS-owned, and loopback remains local.
+    env.putAll(networkRoute.environment)
     // Host, model tools and plugin manager all launch Node subprocesses.
     // Install the noexec adapter in the shared Node environment, not just
     // the plugin installer. Never mutate process-global Android settings.
@@ -4003,7 +4090,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
             failures += forceStatus
             Log.e(TAG, "DSH process exit not confirmed: $forceStatus")
           } else {
-            if (ACTIVE_PROCESS.compareAndSet(process, null)) ACTIVE_PROCESS_MODE.set(null)
+            if (ACTIVE_PROCESS.compareAndSet(process, null)) { ACTIVE_PROCESS_MODE.set(null); ACTIVE_HOST_NETWORK_ROUTE.set(null) }
             if (engineProcess === process) engineProcess = null
           }
         } catch (t: Throwable) {
@@ -4034,6 +4121,8 @@ class EngineManager(private val context: Context, private val pickToken: String?
      */
     private val ACTIVE_PROCESS = java.util.concurrent.atomic.AtomicReference<Process?>(null)
     private val ACTIVE_PROCESS_MODE = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    private val ACTIVE_HOST_NETWORK_ROUTE = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    private val NETWORK_PROBE_RUNNING = java.util.concurrent.atomic.AtomicBoolean(false)
     private val PROCESS_LIFECYCLE_LOCK = Any()
     private val RUNTIME_INSTALL_LOCK = Any()
     private val STOP_GENERATION = java.util.concurrent.atomic.AtomicLong(0)
