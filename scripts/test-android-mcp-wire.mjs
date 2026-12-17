@@ -85,6 +85,13 @@ async function test(kind,dir){
     assert.equal((await service.request('tools/list',{})).tools.length,names.length,'MCP must remain usable after tool failure');
     if(kind==='mobile'){
       assert.ok(init.capabilities.resources && init.capabilities.prompts, 'resource and prompt support missing');
+      for(const name of ['device_capture','ui_scenario','analysis_book','mcp_policy','remote_profile','tool_author','storage_guard']){
+        assert.ok(names.includes(name),'packaged mobile lab missing '+name);
+      }
+      const budget=await call('mcp_schema_budget',{});
+      assert.equal(budget.full.count-budget.compact.count,20);
+      assert.equal((await call('ui_snapshot',{})).available,false);
+      assert.equal((await call('shizuku_session',{})).probeReady,false);
       const catalog=await call('mcp_inventory',{server:'mobile_tools',limit:1});
       assert.equal(catalog.total,names.length);
       assert.equal(catalog.tools.length,1);
