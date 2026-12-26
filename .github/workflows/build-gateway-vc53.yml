@@ -2,7 +2,7 @@ name: DSH 0.3.0-rc.4 gateway readiness hotfix
 on:
   push:
     branches: ['build/dsh-rc4-gateway-vc53']
-    paths: ['.github/workflows/build-gateway-vc53.yml']
+    paths: ['.github/workflows/build-gateway-vc53.yml', 'app/src/test/**']
 permissions:
   actions: read
   contents: read
