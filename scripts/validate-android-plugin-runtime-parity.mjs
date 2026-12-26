@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSH Android plugin runtime artifact parity gate (0.2.2-rc.5).
+ * DSH Android plugin runtime artifact parity gate for the pinned runtime release.
  *
  * Checks the ACTUALLY INSTALLED package family, not README promises. The
  * Android APK must ship the upstream Host/Cordis/Web client/RPC/MCP parts as
@@ -44,7 +44,8 @@ function exportedFiles(packageDir, entry) {
     return path.startsWith(root + sep) && existsSync(path) && statSync(path).isFile()
   })
 }
-export function validate(modulesDir) {
+export function validate(modulesDir, expectedVersion = '0.2.2-rc.5') {
+  assert.match(expectedVersion, /^\d+\.\d+\.\d+(?:-[\w.]+)?$/, 'exact release version required')
   const missing = []
   const inspected = []
   for (const name of PACKAGES) {
@@ -55,8 +56,8 @@ export function validate(modulesDir) {
     try { pkg = JSON.parse(readFileSync(filename, 'utf8')) }
     catch (error) { missing.push(name + ': malformed package.json (' + String(error) + ')'); continue }
     if (pkg.name !== name) missing.push(name + ': manifest identity mismatch')
-    if (name !== '@deepseek-ai/cordis' && pkg.version !== '0.2.2-rc.5') {
-      missing.push(name + ': version ' + String(pkg.version) + ' differs from DSH 0.2.2-rc.5')
+    if (name !== '@deepseek-ai/cordis' && pkg.version !== expectedVersion) {
+      missing.push(name + ': version ' + String(pkg.version) + ' differs from DSH ' + expectedVersion)
     }
     // The CLI package exposes bin.js through the bin map, whereas Cordis
     // and the other runtime packages expose normal JS library entrypoints.
@@ -92,9 +93,9 @@ function selfTest() {
 }
 if (process.argv[2] === '--self-test') selfTest()
 else if (process.argv[2]) {
-  const results = validate(resolve(process.argv[2]))
+  const results = validate(resolve(process.argv[2]), process.argv[3])
   console.log('[DSH] Plugin runtime family entry/exports integrity: OK (' + results.length + ' packages)')
 } else {
-  console.error('usage: node validate-android-plugin-runtime-parity.mjs --self-test | <node_modules-dir>')
+  console.error('usage: node validate-android-plugin-runtime-parity.mjs --self-test | <node_modules-dir> [expected-version]')
   process.exitCode = 2
 }

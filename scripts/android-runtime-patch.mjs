@@ -276,10 +276,11 @@ function checkPatchedJavaScript(file) {
   if (result.status !== 0) throw new Error(`patched JavaScript failed syntax check: ${file}\n${result.stderr || result.stdout}`)
 }
 
-// Modern Android sessions without a saved model policy can use any registered,
-// resolvable LLM route. Discovery and delegation must agree, including forks.
-// Explicit Session policies and the provider preflight remain authoritative.
-if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+// Legacy 0.2.2 compatibility only. The 0.3 release family owns live model
+// selection settings at the Host; the old Session policy transformation is
+// incompatible with that contract. Preserve the upstream authorization and
+// preset defaults rather than porting the old policy override.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5') && !versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
   eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/index.js', patchSubagentModelRouting, { mandatory: true })
   eachPackage('@deepseek-ai/dsh-subagent', 'lib/index.js', patchSubagentForkModel, { mandatory: true })
   eachPackage('@deepseek-ai/dsh-base', 'cordis.patch.yml', patchSubagentBaseDelegation, { mandatory: true })
@@ -287,9 +288,28 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     eachPackage('@deepseek-ai/dsh-web-app', `presets/${preset}.patch.yml`, patchSubagentForkPreset, { mandatory: true })
   }
   eachPackage('@deepseek-ai/dsh-client-ui-settings-subagent', 'lib/client.js', patchSubagentModelSettings, { mandatory: true })
-  // Product Codex is separate from a generic LLM subagent. Fix its JavaScript
-  // launcher when installed; native app-server availability/auth still apply.
+}
+// Optional legacy Codex launcher is independently verified on the pinned 0.2.2
+// package; the 0.3 family must not inherit an unreviewed launcher rewrite.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5') && !versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
   eachPackage('@deepseek-ai/dsh-subagent-codex', 'lib/index.js', patchCodexSubagentLaunch, { requiredIfPresent: true })
+}
+if (versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
+  eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/index.js', file => {
+    const source = read(file)
+    if (!source.includes('subagentModelSelection') || !source.includes('allowedRoutes') ||
+        !source.includes('MODEL_ROUTE_NOT_ALLOWED')) {
+      throw new Error('upstream Host model selection authorization seam changed: ' + file)
+    }
+    return 'upstream-safe'
+  }, { mandatory: true })
+  eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/model-selection-settings.js', file => {
+    const source = read(file)
+    if (!source.includes('allowedRoutes') || !source.includes('INVALID_MODEL_SELECTION_SETTINGS')) {
+      throw new Error('upstream live model selection settings seam changed: ' + file)
+    }
+    return 'upstream-safe'
+  }, { mandatory: true })
 }
 
 function patchCodeRuntimeWorker(indexFile) {

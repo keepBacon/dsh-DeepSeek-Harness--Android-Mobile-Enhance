@@ -40,7 +40,7 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/dsh-runtime-family.mjs" verify-installed "$RUNNER_TEMP/dsh-family.json" node_modules 0.3.0-rc.4
           test -f node_modules/@deepseek-ai/dsh-client-ui-plugin-manager/lib/client.js
           test -f node_modules/@deepseek-ai/dsh/lib/bin.js
-          node "$GITHUB_WORKSPACE/scripts/validate-android-plugin-runtime-parity.mjs" node_modules
+          node "$GITHUB_WORKSPACE/scripts/validate-android-plugin-runtime-parity.mjs" node_modules 0.3.0-rc.4
           node "$GITHUB_WORKSPACE/scripts/test-android-cordis-runtime-parity.mjs" node_modules
           # React is an official browser singleton, not a Host dependency.
           # Install it ONLY in the test fixture, never mutate the locked Host graph.
@@ -56,13 +56,10 @@ jobs:
           # Real published Browser/Host Remote graph: authenticated loopback
           # RPC, durable Host state changes and Cordis cleanup.
           node "$GITHUB_WORKSPACE/scripts/test-android-official-remote-wire-parity.mjs" node_modules
-          # Execute routing and preset tests against the published production
-          # bundles, before applying the Android-only runtime transformations.
-          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-model-routing.mjs" node_modules
-          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-fork-model.mjs" node_modules
-          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-ui-presets.mjs" node_modules
-          # Product Codex is optional and absent from the default Host graph.
-          # Check its pinned published bundle without altering that locked graph.
+          # Validate the new Host-owned settings against the actual 0.3 package.
+          # The old policy/preset/launcher fixtures remain in static-preflight
+          # for their pinned release; do not apply them to the new release.
+          node "$GITHUB_WORKSPACE/scripts/test-android-subagent-030-policy.mjs" node_modules
           node "$GITHUB_WORKSPACE/scripts/test-android-codex-subagent-launch.mjs" --published
           # Exercise actual 0.3.0 compiled bundles before a costly ARM64
           # runtime rebuild. Keep the 0.1.5-specific contract tests separate.
