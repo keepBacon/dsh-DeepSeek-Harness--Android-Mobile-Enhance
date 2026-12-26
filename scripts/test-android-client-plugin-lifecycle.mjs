@@ -43,15 +43,17 @@ const facade = {
   load(registration) { this.pendingQueue.push(registration) },
 }
 globalThis.window = { __ModuleLoader__: facade }
-async function bundle(name) {
-  await import(pathToFileURL(publishedEntry(name, './client')).href)
+async function bundle(name, entry = publishedEntry(name, './client')) {
+  await import(pathToFileURL(entry).href)
   const found = facade.pendingQueue.find(item => item.id === name)
   assert.ok(found, name + ' did not call the official __ModuleLoader__.load protocol')
   return found
 }
-function materialize(name, registration) {
-  const requireNode = createRequire(join(installed(name), 'package.json'))
+const browserExports = new Map()
+function materialize(name, registration, packageDirectory = installed(name)) {
+  const requireNode = createRequire(join(packageDirectory, 'package.json'))
   const requireBundle = (specifier) => {
+    if (browserExports.has(specifier)) return browserExports.get(specifier)
     try { return requireNode(specifier) }
     catch (error) {
       // The official Web kernel supplies browser-only module seeds. These
@@ -65,6 +67,18 @@ function materialize(name, registration) {
   requireBundle.async = async (specifier) => import(specifier)
   requireBundle.asset = (value) => value
   return registration.factory(requireBundle)
+}
+if (release === '0.3.0-rc.4') {
+  // The /client export is a classic registration bundle, not a Node module.
+  // Materialize the real platform singleton before the renderer imports it.
+  const slotsName = '@deepseek-ai/dsh-client-ui-slots'
+  const pkgRoot = join(resolve(platformRoot), 'node_modules', slotsName)
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.version, release)
+  const slotRegistration = await bundle(slotsName, requirePlatform.resolve(slotsName + '/client'))
+  const slotExports = materialize(slotsName, slotRegistration, pkgRoot)
+  assert.equal(typeof slotExports.SlotCore, 'function')
+  browserExports.set(slotsName + '/client', slotExports)
 }
 const moduleRegistration = await bundle('@deepseek-ai/dsh-client-modules')
 const rendererRegistration = await bundle('@deepseek-ai/dsh-client-ui-renderer')
