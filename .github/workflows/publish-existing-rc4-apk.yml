@@ -37,6 +37,7 @@ jobs:
           repository: ${{ github.repository }}
           run-id: '51900374494'
           path: dist
+          merge-multiple: true
       - name: Verify the original signed APK checksum
         shell: bash
         run: |
