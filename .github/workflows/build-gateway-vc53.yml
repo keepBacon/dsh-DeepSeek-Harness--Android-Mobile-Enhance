@@ -1,0 +1,82 @@
+name: DSH 0.3.0-rc.4 gateway readiness hotfix
+on:
+  push:
+    branches: ['build/dsh-rc4-gateway-vc53']
+    paths: ['.github/workflows/build-gateway-vc53.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  assemble-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Reuse verified build 175 runtime
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17893891308
+          merge-multiple: true
+          run-id: 51900374494
+          github-token: ${{ github.token }}
+          path: .
+      - name: Verify unchanged runtime and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.3.0-rc.4 --expected-commit 22a53e17f6b4c38096bfa655da76c46f2f9887b3
+          python3 - <<'PY'
+          import json, pathlib
+          d=json.loads(pathlib.Path('runtime-audit.json').read_text())
+          pathlib.Path('app/src/main/assets/runtime-version.txt').write_text('app=0.1.2\ndsh='+d['dsh_version']+'\nsha256='+d['runtime_sha256']+'\n')
+          PY
+      - name: Restore original validated signing key
+        shell: bash
+        env:
+          DSH_LEGACY_DEBUG_KEYSTORE_B64: ${{ secrets.DSH_LEGACY_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-restore-legacy-keystore.py --expected-sha256 0dfb924793215056c19d413987c9858b8aa9d90604ffb18d60cfd75be0697792
+      - name: Run gateway regression tests and build signed versionCode 53
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=53
+          mkdir -p dist
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --v4-signing-enabled false --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --out dist/DSH-ARM64-Signed-Gateway-vc53.apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK package, signature, version and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-verify-current-apk.py \
+            --apk dist/DSH-ARM64-Signed-Gateway-vc53.apk \
+            --snapshot app/src/main/assets/snapshot.tar.xz \
+            --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
+            --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
+            --version-code 53 \
+            --family-lock runtime-release-family.json \
+            --expected-dsh-version 0.3.0-rc.4
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSH-ARM64-Gateway-vc53
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gateway-vc53-unit-test-results
+          path: app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 7
