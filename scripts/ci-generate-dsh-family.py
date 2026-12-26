@@ -10,8 +10,8 @@ import json
 import pathlib
 import subprocess
 
-TARGET_VERSION = "0.2.2-rc.5"
-TARGET_COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
+TARGET_VERSION = "0.3.0-rc.4"
+TARGET_COMMIT = "22a53e17f6b4c38096bfa655da76c46f2f9887b3"
 TAG = "dsh-v" + TARGET_VERSION
 REQUIRED_VENDORS = {
     "@deepseek-ai/cordis",
@@ -23,6 +23,15 @@ REQUIRED_VENDORS = {
     "@deepseek-ai/cordis-plugin-timer",
     "@deepseek-ai/cosmokit",
     "@deepseek-ai/schemastery",
+    "@deepseek-ai/cordis-element",
+    "@deepseek-ai/cordis-fetch-file",
+    "@deepseek-ai/cordis-plugin-http",
+    "@deepseek-ai/cordis-plugin-im-adapter-lark",
+    "@deepseek-ai/cordis-plugin-im-adapter-qq",
+    "@deepseek-ai/cordis-plugin-im-adapter-telegram",
+    "@deepseek-ai/cordis-plugin-im-core",
+    "@deepseek-ai/satori-element",
+    "@deepseek-ai/cordis-plugin-im-markdown",
 }
 
 def load(path):
@@ -36,6 +45,8 @@ def generate(root):
     top = load(root / "package.json")
     if top.get("packageManager") != "pnpm@11.28.5":
         raise ValueError("pinned pnpm release changed")
+    if top.get("engines", {}).get("node") != "^24.22.3 || >=26.13.1":
+        raise ValueError("pinned upstream Node engine requirement changed")
     manifests = sorted((root / "packages").glob("*/*/package.json"))
     manifests.extend(sorted((root / "apps").glob("*/package.json")))
     manifests.extend(sorted((root / "native/system/packages").glob("*/package.json")))
@@ -53,7 +64,9 @@ def generate(root):
     if len(packages) < 200 or "@deepseek-ai/dsh-client-ui-plugin-manager" not in packages:
         raise ValueError("incomplete modern DSH package inventory")
     vendor = {}
-    for path in sorted((root / "vendor").glob("*/package.json")):
+    vendor_manifests = sorted((root / "vendor").glob("*/package.json"))
+    vendor_manifests.extend(sorted((root / "vendor/im").glob("*/package.json")))
+    for path in vendor_manifests:
         pkg = load(path)
         name,version = pkg.get("name"),pkg.get("version")
         if name in vendor or name not in REQUIRED_VENDORS:

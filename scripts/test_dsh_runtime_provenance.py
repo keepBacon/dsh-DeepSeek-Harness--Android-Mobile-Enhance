@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Release provenance tests using pure metadata, no device or APK fixtures."""
 import importlib.util
+import json
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 import unittest
 
@@ -14,9 +17,10 @@ def load(name, filename):
 
 runtime = load("ci_validate_runtime", "ci-validate-runtime.py")
 apk = load("ci_verify_current_apk", "ci-verify-current-apk.py")
+family_generator = load("ci_generate_dsh_family", "ci-generate-dsh-family.py")
 
-VERSION = "0.2.2-rc.5"
-COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
+VERSION = "0.3.0-rc.4"
+COMMIT = "22a53e17f6b4c38096bfa655da76c46f2f9887b3"
 SHA = "a" * 64
 
 def scenario():
@@ -39,6 +43,38 @@ def scenario():
     }
     return family, installed, compat
 
+
+class Upstream030FamilyContract(unittest.TestCase):
+    def fixture(self, root):
+        def write(path, content):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(content))
+        write(root / "package.json", {"packageManager": "pnpm@11.28.5",
+                                      "engines": {"node": "^24.22.3 || >=26.13.1"}})
+        names = ["@deepseek-ai/dsh", "@deepseek-ai/dsh-client-ui-plugin-manager"]
+        names.extend("@deepseek-ai/dsh-fixture-" + str(i) for i in range(200))
+        for i, name in enumerate(names):
+            write(root / "packages/core" / str(i) / "package.json",
+                  {"name": name, "version": VERSION})
+        for i, name in enumerate(sorted(family_generator.REQUIRED_VENDORS)):
+            base = root / ("vendor/im" if "im-" in name or name.endswith("satori-element") else "vendor")
+            write(base / str(i) / "package.json", {"name": name, "version": "1.0.0"})
+
+    def test_nested_vendor_family_and_engine_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fixture(root)
+            with patch.object(family_generator.subprocess, "check_output", return_value=COMMIT):
+                result = family_generator.generate(root)
+                self.assertEqual(result["version"], VERSION)
+                self.assertEqual(result["sourceCommit"], COMMIT)
+                self.assertEqual(len(result["vendorPackages"]), 18)
+                self.assertIn("@deepseek-ai/cordis-plugin-im-core", result["vendorPackages"])
+                self.assertIn("@deepseek-ai/satori-element", result["vendorPackages"])
+                (root / "package.json").write_text(json.dumps({
+                    "packageManager": "pnpm@11.28.5", "engines": {"node": ">=24"}}))
+                with self.assertRaisesRegex(ValueError, "Node engine"):
+                    family_generator.generate(root)
 
 class ReleaseProvenanceContract(unittest.TestCase):
     def check(self, family, installed, compat, embedded=None, sha=SHA):

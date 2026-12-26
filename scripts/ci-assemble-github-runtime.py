@@ -49,7 +49,7 @@ TOOL_SEEDS = (
     # Linux x86_64 user-mode emulator, not a Windows DLL loader or KVM.
     "qemu-user-x86-64",
     "lua-language-server",
-    # DSH 0.2.2 requires Node >=24.9; refresh the Android ELF, not just JS.
+    # DSH 0.3.0 requires Node ^24.22.3 or >=26.13.1; refresh ARM64 ELF.
     "nodejs", "npm",
 )
 TOOL_COMMANDS = (
@@ -313,14 +313,15 @@ def fetch_packages(stage, workspace):
         entry = stage / "usr/bin" / cli
         if not (entry.is_file() or entry.is_symlink()):
             raise ValueError("Termux package manager entrypoint missing: " + cli)
-    # The published DSH CLI enforces engines.node >=24.9.0. Retaining the
+    # The published DSH CLI enforces ^24.22.3 || >=26.13.1. Retaining the
     # signed seed's Node 22 is not an upgrade even with a correct JS graph.
     node_package = next((p for p in manifest if p["package"] == "nodejs"), None)
     if not node_package:
-        raise ValueError("DSH 0.2.2 requires refreshed native Termux nodejs")
+        raise ValueError("DSH 0.3.0 requires refreshed native Termux nodejs")
     node_version = re.match(r"^(\d+)\.(\d+)\.(\d+)", node_package["version"] or "")
-    if not node_version or tuple(map(int, node_version.groups())) < (24, 9, 0):
-        raise ValueError("Termux nodejs below required 24.9.0: " + str(node_package["version"]))
+    version_tuple = tuple(map(int, node_version.groups())) if node_version else (0, 0, 0)
+    if not ((version_tuple[0] == 24 and version_tuple >= (24, 22, 3)) or version_tuple >= (26, 13, 1)):
+        raise ValueError("Termux nodejs outside required ^24.22.3 || >=26.13.1: " + str(node_package["version"]))
     node_elf = stage / "usr/bin/node"
     with node_elf.open("rb") as node_file:
         hdr = node_file.read(20)
@@ -624,7 +625,7 @@ def main():
                         args.repo / "runtime-release-family.json")
         # Older validation workflows still point at the checked-in 0.1.5
         # family lock. During this ephemeral builder job they must validate
-        # against the *generated 0.2.2* lock, not the legacy source baseline.
+        # against the *generated 0.3.0* lock, not the legacy source baseline.
         # Both paths are copied from the exact same pinned upstream manifest;
         # no package/version checks are disabled.
         shutil.copyfile(stage / "usr/lib/dsh-release-family.json",
@@ -637,7 +638,7 @@ def main():
         # rely on the Termux execution bridge for nested CLI commands.
         subprocess.run(
             ["node", str(args.repo / "scripts/android-runtime-patch.mjs"), str(stage / "usr")],
-            check=True, env={**os.environ, "DSH_TARGET_VERSION": "0.2.2-rc.5",
+            check=True, env={**os.environ, "DSH_TARGET_VERSION": "0.3.0-rc.4",
                              "DSH_COMPAT_ONLY_PACKAGES": "@deepseek-ai/dsh-terminal-bash,@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-bash-local,@deepseek-ai/dsh-subprocess-local,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-session-persistence-jsonl,@deepseek-ai/dsh-fs-local,@deepseek-ai/dsh-attachment-local,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex"})
         patch_web_fetch_limits(stage)
         stage_modsearch(stage, workspace)
