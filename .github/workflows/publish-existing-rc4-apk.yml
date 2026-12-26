@@ -1,0 +1,92 @@
+name: Publish verified DSH Android rc.4 build 175
+on:
+  push:
+    branches: ['release/dsh-0.3.0-rc.4-build-175']
+    paths: ['.github/workflows/publish-existing-rc4-apk.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-dsh-rc4-build-175
+  cancel-in-progress: false
+jobs:
+  publish-prerelease:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SOURCE_RUN: '51900374494'
+      SOURCE_COMMIT: da63db8e82d7a64c2334a6770e6c6b006f1aef60
+      ARTIFACT_ID: '17893631595'
+      ARTIFACT_DIGEST: sha256:58eab647a64280d377d8fba1acd72f92a5ae016ced7c8e4053ccd2cb648203ea
+      RELEASE_TAG: dsh-android-0.3.0-rc.4-build-175
+      APK_NAME: DSH-ARM64-Signed-Upgrade-175.apk
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify source run and immutable artifact identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg sha "$SOURCE_COMMIT" '.head_sha == $sha and .status == "completed" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg sha "$SOURCE_COMMIT" --arg digest "$ARTIFACT_DIGEST" --argjson run "$SOURCE_RUN" '.name == "DSH-ARM64-APK-175" and .expired == false and .digest == $digest and .workflow_run.id == $run and .workflow_run.head_sha == $sha'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '17893631595'
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: '51900374494'
+          path: dist
+      - name: Verify the original signed APK checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re
+          dist = pathlib.Path("dist")
+          apk = dist / os.environ["APK_NAME"]
+          assert apk.is_file() and not apk.is_symlink()
+          checksum = dist / "SHA256SUMS.txt"
+          lines = checksum.read_text().splitlines()
+          matches = [m.group(1) for line in lines if (m := re.fullmatch(r"([a-fA-F0-9]{64}) [ *]" + re.escape(apk.name), line))]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one checksum for the APK")
+          with apk.open("rb") as source:
+              actual = hashlib.file_digest(source, "sha256").hexdigest()
+          if actual != matches[0].lower():
+              raise SystemExit("Signed APK hash mismatch")
+          # Only list the APK that this release actually distributes.
+          checksum.write_text(actual + "  " + apk.name + "\n")
+          print("Verified original signed APK SHA256:", actual)
+          PY
+      - name: Publish original APK as a prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="dist/$APK_NAME"
+          actual="$(cut -d' ' -f1 dist/SHA256SUMS.txt)"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Refusing to overwrite an existing release" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_COMMIT" --draft --prerelease --latest=false \
+            --title "DSH Android 0.3.0-rc.4 (build 175, prerelease)" \
+            --notes "Original signed ARM64 APK from successful Actions build $SOURCE_RUN (versionCode 46). SHA256 verified before upload. Not rebuilt or re-signed. Runtime and integration gates passed; physical Android device smoke tests and Sharp image-processing compatibility remain unverified. This is a prerelease; back up user data before updating. Source build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN"
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" "$apk" dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "Upload failed; release remains a draft." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          expected_size="$(stat -c%s "$apk")"
+          release_id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
+            jq -e --arg name "$APK_NAME" --arg digest "sha256:$actual" --argjson size "$expected_size" \
+            '.draft == true and .prerelease == true and ([.assets[] | select(.name == $name and .size == $size and .state == "uploaded" and .digest == $digest)] | length == 1) and ([.assets[] | select(.name == "SHA256SUMS.txt" and .state == "uploaded")] | length == 1)'
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,isPrerelease,isDraft,assets
