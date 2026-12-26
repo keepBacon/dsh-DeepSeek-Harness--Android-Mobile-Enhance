@@ -1,0 +1,70 @@
+name: Publish verified DSH gateway versionCode 53
+on:
+  push:
+    branches: ['release/dsh-rc4-gateway-vc53']
+    paths: ['.github/workflows/publish-gateway-vc53.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-gateway-vc53
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: dsh-android-0.3.0-rc.4-gateway-vc53
+      SOURCE_COMMIT: 0753478c4210156dbdae2c5f0791ac6e2678ee6f
+    steps:
+      - name: Retrieve the verified signed APK from its pinned build
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17925631344
+          merge-multiple: true
+          run-id: 51981710349
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify build provenance and APK SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51981710349" | jq -e --arg sha "$SOURCE_COMMIT" '.conclusion == "success" and .head_sha == $sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17925631344" | jq -e '.expired == false and .digest == "sha256:6b96d2388915d67bf0f38b6d11653c806f3386d4a3793450a2c45ea1ca2a37a3"' >/dev/null
+          test -s dist/DSH-ARM64-Signed-Gateway-vc53.apk
+          test -s dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 2
+      - name: Publish direct signed APK download as prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_COMMIT" --draft --prerelease --latest=false \
+            --title "DSH Android 0.3.0-rc.4 Gateway startup fix (versionCode 53)" \
+            --notes "Verified full signed ARM64 APK, versionCode 53, identical embedded runtime and legacy signer. Fixes Android gateway readiness detection with authentication preserved and redacts launch tokens from diagnostics. Regression tests and package/runtime verification passed on Actions run 51981710349. Android device startup has not been tested. Existing incompatible plugins still require compatible updates."
+          for attempt in 1 2 3 4; do
+            if gh release upload "$RELEASE_TAG" dist/DSH-ARM64-Signed-Gateway-vc53.apk dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"; then
+              id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+              gh api "repos/$GITHUB_REPOSITORY/releases/$id" > "$RUNNER_TEMP/release.json"
+              python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          release=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert release['draft'] and release['prerelease']
+          assets={a['name']:a for a in release['assets']}
+          for p in pathlib.Path('dist').iterdir():
+              a=assets[p.name]
+              assert a['size']==p.stat().st_size, p
+              assert a['digest']=='sha256:'+hashlib.file_digest(p.open('rb'),'sha256').hexdigest(), p
+          PY
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+              gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
