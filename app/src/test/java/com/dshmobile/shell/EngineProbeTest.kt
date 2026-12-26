@@ -1,29 +1,52 @@
 package com.dshmobile.shell
 
-import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.net.URL
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Test
 
 class EngineProbeTest {
   private fun withServer(answer: (String, String?, String?) -> Triple<Int, String, String>, run: (String) -> Unit) {
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-    server.createContext("/") { exchange ->
-      val (code, contentType, body) = answer(
-        exchange.requestURI.rawQuery.orEmpty(),
-        exchange.requestHeaders.getFirst("Authorization"),
-        exchange.requestHeaders.getFirst("Cookie")
-      )
-      val bytes = body.toByteArray(Charsets.UTF_8)
-      exchange.responseHeaders.set("Content-Type", contentType)
-      exchange.sendResponseHeaders(code, bytes.size.toLong())
-      exchange.responseBody.use { it.write(bytes) }
-    }
-    server.start()
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val failure = AtomicReference<Throwable?>(null)
+    val worker = Thread {
+      try {
+        while (!server.isClosed) server.accept().use { socket ->
+          socket.soTimeout = 2500
+          val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+          val request = reader.readLine() ?: return@use
+          val headers = mutableMapOf<String, String>()
+          while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) break
+            headers[line.substringBefore(':').lowercase()] = line.substringAfter(':', "").trim()
+          }
+          val query = request.split(' ', limit = 3)[1].substringAfter('?', "")
+          val (code, contentType, body) = answer(query, headers["authorization"], headers["cookie"])
+          val bytes = body.toByteArray(Charsets.UTF_8)
+          val response = "HTTP/1.1 $code Test\r\nContent-Type: $contentType\r\nContent-Length: " +
+            bytes.size + "\r\nConnection: close\r\n\r\n"
+          socket.getOutputStream().apply {
+            write(response.toByteArray(Charsets.US_ASCII))
+            write(bytes)
+            flush()
+          }
+        }
+      } catch (t: SocketException) {
+        if (!server.isClosed) failure.set(t)
+      } catch (t: Throwable) { failure.set(t) }
+    }.apply { isDaemon = true; start() }
     try {
-      run("http://127.0.0.1:" + server.address.port)
-    } finally { server.stop(0) }
+      run("http://127.0.0.1:" + server.localPort)
+    } finally {
+      server.close()
+      worker.join(3500)
+    }
+    failure.get()?.let { throw it }
+    assertFalse("mock server must stop", worker.isAlive)
   }
 
   @Test fun currentTokenMiddlewareIsIdentifiableWithoutValidCredentials() {
