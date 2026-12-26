@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Published 0.2.2-rc.5 DSH Cordis/MCP/ToolRuntime wire acceptance.
+ * Published, pinned DSH Cordis/MCP/ToolRuntime wire acceptance.
  *
  * Real SDK stdio child + Streamable HTTP endpoint, no fake Client or
  * synthetic tool responses. This is a Node integration test: Android app-UID
@@ -21,10 +21,13 @@ if (!graph || !fixtureRoot) {
   console.error('usage: DSH_MCP_WIRE_FIXTURE_ROOT=<sdk root> node test-android-official-mcp-wire-parity.mjs <node_modules-dir>')
   process.exit(2)
 }
+const release = process.argv[3] ?? '0.2.2-rc.5'
+const cordisVersion = { '0.2.2-rc.5': '4.1.0', '0.3.0-rc.4': '4.2.1' }[release]
+assert.ok(cordisVersion, 'unreviewed DSH wire release')
 const installed = name => join(resolve(graph), name)
 const entry = name => {
   const pkg = JSON.parse(readFileSync(join(installed(name), 'package.json'), 'utf8'))
-  assert.equal(pkg.version === '0.2.2-rc.5' || name === '@deepseek-ai/cordis', true, name + ' release mismatch')
+  assert.equal(pkg.version, name === '@deepseek-ai/cordis' ? cordisVersion : release, name + ' release mismatch')
   const declaration = pkg.exports?.['.'] ?? pkg.main
   const file = typeof declaration === 'string' ? declaration : declaration?.default ?? declaration?.import
   assert.equal(typeof file, 'string', name + ' missing compiled entry')

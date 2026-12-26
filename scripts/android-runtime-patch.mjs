@@ -808,13 +808,16 @@ eachPackage('@deepseek-ai/dsh-bash-local', 'lib/index.js', (file) => {
   const envMarker = 'DSH Android compat: model Bash environment without preload'
   let changed = false
   if (!source.includes(marker)) {
-    const call = /this\.(executeArgv|runArgv)\(\s*spec\s*,\s*\[\s*["']bash["']\s*,\s*["']-c["']\s*,\s*spec\.command\s*\]\s*\)/g
+    // 0.3 declares Bash through this.program.executable; keep the exact
+    // upstream executable expression on desktop and the existing Android
+    // embedded Bash path only on Android.
+    const call = /this\.(executeArgv|runArgv)\(\s*spec\s*,\s*\[\s*(["']bash["']|this\.program\.executable)\s*,\s*["']-c["']\s*,\s*spec\.command\s*\]\s*\)/g
     const matches = [...source.matchAll(call)]
     if (matches.length !== 1) throw new Error('bash-local linker seam changed (' + matches.length + '): ' + file)
-    const replacement = (_match, method) => `this.${method}(spec, process.env.DSH_ANDROID_STANDALONE === "1"
+    const replacement = (_match, method, executable) => `this.${method}(spec, process.env.DSH_ANDROID_STANDALONE === "1"
       ? ["/system/bin/sh", (process.env.TERMUX__PREFIX || process.env.PREFIX) + "/libexec/dsh-mobile/android-exec.sh",
          (process.env.TERMUX__PREFIX || process.env.PREFIX) + "/bin/bash", "-c", spec.command]
-      : ["bash", "-c", spec.command]) /* ${marker} */`
+      : [${executable}, "-c", spec.command]) /* ${marker} */`
     source = source.replace(call, replacement)
     changed = true
   }
@@ -1242,6 +1245,24 @@ eachPackage('@deepseek-ai/dsh-fs-local', 'lib/index.js', (file) => {
   let txt = read(file)
   const marker = 'DSH Android compat: /storage hard-link fallback'
   if (txt.includes(marker)) return 'already'
+  // In 0.3 the guarded publication lives in dsh-util-file-operations.
+  // Use its documented local-only linkFile hook; do not patch the shared
+  // remote/sandbox implementation, and never reinterpret a sandbox denial.
+  if (versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
+    const anchor = /replaceFile:\s*replaceFileWin32\s*,\s*\.\.\.hooks\b/g
+    const matches = [...txt.matchAll(anchor)]
+    if (matches.length !== 1 || !txt.includes('fileOperation')) {
+      throw new Error('fs-local shared publication hook changed: ' + file)
+    }
+    const helper = fs.readFileSync(new URL('./android-local-exclusive-link.mjs', import.meta.url), 'utf8')
+      .replace(/^export async function /gm, 'async function ')
+    txt = helper + '\n' + txt.replace(anchor,
+      'replaceFile: replaceFileWin32, ...(process.platform === "android" ? { linkFile: androidLocalExclusiveLink } : {}), ...hooks')
+    txt += '\n// ' + marker + ' (localFileOperation linkFile hook)\n'
+    write(file, txt)
+    checkPatchedJavaScript(file)
+    return 'patched'
+  }
   // The 0.2.2 npm bundle uses displayPath (not createIfAbsent.displayPath)
   // when reporting writeFileAtomic failures; accept either known shape.
   const re = /([ \t]+)await throwGuardedCreateFailure\(error, absolutePath, (createIfAbsent\.displayPath|displayPath), inspectPublicationTarget\);/

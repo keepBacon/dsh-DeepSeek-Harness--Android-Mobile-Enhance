@@ -25,6 +25,10 @@ const publishedEntry = (name, subpath) => {
   assert.equal(typeof file, 'string', name + ' missing published ' + subpath)
   return resolve(installed(name), file)
 }
+const release = process.argv[3] ?? '0.2.2-rc.5'
+assert.equal(manifest('@deepseek-ai/dsh-client-modules').version, release)
+assert.equal(manifest('@deepseek-ai/dsh-client-ui-renderer').version, release)
+assert.ok(['0.2.2-rc.5', '0.3.0-rc.4'].includes(release), 'unreviewed client loader contract')
 const { Context } = await import(pathToFileURL(publishedEntry('@deepseek-ai/cordis', '.')).href)
 const platformRoot = process.env.DSH_TEST_BROWSER_PLATFORM_ROOT
 assert.ok(platformRoot, 'test requires a separately installed real React browser platform')
@@ -76,7 +80,7 @@ const BUNDLE = '@parity-fixture/configurable'
 const makeUrl = (id, rev) => '/??' + id + '/client.js&rev=' + rev
 const wire = {
   rev: 'fixture-1',
-  release: { version: '0.2.2-rc.5' },
+  release: { version: release },
   entries: [
     { id: SHELL, rev: 'shell', url: makeUrl(SHELL, 'shell'), immediately: true },
     { id: ID, rev: 'v1', url: makeUrl(ID, 'v1') },
@@ -90,7 +94,9 @@ let builds = 0
 const registrations = []
 const modules = createClientModuleSystem(
   facade, { id: SHELL, exports: { createClientModuleSystem } }, {
-    boot: wire, staticModules: {},
+    // 0.3 accepts delivered static registration manifests, not a record of
+    // already materialized exports. This fixture supplies no extra registrants.
+    boot: wire, staticModules: release === '0.3.0-rc.4' ? [] : {},
     async loadBundle(url) {
       assert.match(url, /@parity-fixture\/client-ui\/client\.js/)
       builds++
@@ -171,4 +177,5 @@ assert.equal(slots('plugins.bundle.config').length, 0)
 assert.ok(registrations.includes('disposed-v2'))
 root.registry.delete(owner)
 while (owner.inertia) await owner.inertia
+if (typeof modules.dispose === 'function') await modules.dispose()
 console.log('[DSH] Published ClientModuleSystem + Cordis + SlotRegistry third-party lifecycle: OK')

@@ -30,6 +30,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dsh-graph"
           node scripts/dsh-runtime-family.mjs manifest "$RUNNER_TEMP/dsh-family.json" 0.3.0-rc.4 11.28.5 > "$RUNNER_TEMP/dsh-graph/package.json"
       - name: Resolve, install and verify exact modern DSH NPM graph
+        id: resolved-graph
         shell: bash
         run: |
           set -euo pipefail
@@ -42,30 +43,60 @@ jobs:
           test -f node_modules/@deepseek-ai/dsh/lib/bin.js
           node "$GITHUB_WORKSPACE/scripts/validate-android-plugin-runtime-parity.mjs" node_modules 0.3.0-rc.4
           node "$GITHUB_WORKSPACE/scripts/test-android-cordis-runtime-parity.mjs" node_modules
+      - name: Real published Web plugin lifecycle
+        if: ${{ !cancelled() && steps.resolved-graph.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dsh-graph"
           # React is an official browser singleton, not a Host dependency.
           # Install it ONLY in the test fixture, never mutate the locked Host graph.
           npm install --prefix "$RUNNER_TEMP/dsh-browser-platform" --no-audit --no-fund --ignore-scripts react@18.2.0 react-dom@18.2.0 @deepseek-ai/dsh-client-ui-slots@0.3.0-rc.4
           DSH_TEST_BROWSER_PLATFORM_ROOT="$RUNNER_TEMP/dsh-browser-platform" \
-            node "$GITHUB_WORKSPACE/scripts/test-android-client-plugin-lifecycle.mjs" node_modules
+            node "$GITHUB_WORKSPACE/scripts/test-android-client-plugin-lifecycle.mjs" node_modules 0.3.0-rc.4
+      - name: Real MCP wire protocol
+        if: ${{ !cancelled() && steps.resolved-graph.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dsh-graph"
           # Real upstream MCP SDK servers are isolated from the shipped Host
           # dependency graph, just like the browser-only platform fixture.
           npm install --prefix "$RUNNER_TEMP/dsh-mcp-wire-fixture" --no-audit --no-fund --ignore-scripts \
             @modelcontextprotocol/server@2.2.0 @modelcontextprotocol/node@2.0.0 zod@4.6.6
           DSH_MCP_WIRE_FIXTURE_ROOT="$RUNNER_TEMP/dsh-mcp-wire-fixture" \
-            node "$GITHUB_WORKSPACE/scripts/test-android-official-mcp-wire-parity.mjs" node_modules
+            node "$GITHUB_WORKSPACE/scripts/test-android-official-mcp-wire-parity.mjs" node_modules 0.3.0-rc.4
+      - name: Real authenticated Host and Browser RPC
+        if: ${{ !cancelled() && steps.resolved-graph.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dsh-graph"
           # Real published Browser/Host Remote graph: authenticated loopback
           # RPC, durable Host state changes and Cordis cleanup.
-          node "$GITHUB_WORKSPACE/scripts/test-android-official-remote-wire-parity.mjs" node_modules
+          node "$GITHUB_WORKSPACE/scripts/test-android-official-remote-wire-parity.mjs" node_modules 0.3.0-rc.4
+      - name: Modern Host settings and pinned legacy launcher fixture
+        if: ${{ !cancelled() && steps.resolved-graph.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dsh-graph"
           # Validate the new Host-owned settings against the actual 0.3 package.
           # The old policy/preset/launcher fixtures remain in static-preflight
           # for their pinned release; do not apply them to the new release.
           node "$GITHUB_WORKSPACE/scripts/test-android-subagent-030-policy.mjs" node_modules
           node "$GITHUB_WORKSPACE/scripts/test-android-codex-subagent-launch.mjs" --published
+      - name: Published Android compatibility patch and idempotence
+        if: ${{ !cancelled() && steps.resolved-graph.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dsh-graph"
           # Exercise actual 0.3.0 compiled bundles before a costly ARM64
           # runtime rebuild. Keep the 0.1.5-specific contract tests separate.
           mkdir -p "$RUNNER_TEMP/dsh-android-sandbox/usr/lib"
           ln -s "$RUNNER_TEMP/dsh-graph/node_modules" "$RUNNER_TEMP/dsh-android-sandbox/usr/lib/node_modules"
-          compat_packages=@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-subprocess-local,@deepseek-ai/dsh-terminal-bash,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex
+          compat_packages=@deepseek-ai/dsh-terminal-bash,@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-bash-local,@deepseek-ai/dsh-subprocess-local,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-session-persistence-jsonl,@deepseek-ai/dsh-fs-local,@deepseek-ai/dsh-attachment-local,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex
           DSH_TARGET_VERSION=0.3.0-rc.4 \
           DSH_COMPAT_ONLY_PACKAGES="$compat_packages" \
             node "$GITHUB_WORKSPACE/scripts/android-runtime-patch.mjs" "$RUNNER_TEMP/dsh-android-sandbox/usr"
@@ -239,6 +270,7 @@ jobs:
           node app/src/main/assets/codex-relay-tdz-compat.mjs --self-test
           node --check app/src/main/assets/codex-subagent-compat.mjs
           node app/src/main/assets/codex-subagent-compat.mjs --self-test
+          node scripts/test-android-local-exclusive-link.mjs
           node scripts/test-android-subagent-model-routing.mjs
           node scripts/test-android-subagent-fork-model.mjs
           node scripts/test-android-subagent-ui-presets.mjs
