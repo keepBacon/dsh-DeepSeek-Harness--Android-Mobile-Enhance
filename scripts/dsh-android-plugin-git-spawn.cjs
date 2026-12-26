@@ -7,6 +7,7 @@
 // or interfere with shell:true (whose expansion semantics must stay intact).
 const childProcess = require('node:child_process')
 const path = require('node:path')
+const fs = require('node:fs')
 const {syncBuiltinESMExports} = require('node:module')
 const {fileURLToPath} = require('node:url')
 
@@ -110,6 +111,42 @@ function adaptAndroidCommand(file, argv=[], options={}) {
   return {command:'/system/bin/sh',args:[bridge,target,...argv],
     options:bridgeOptions(target,options,argv)}
 }
+// pnpm 11's Git prepare-package path synthesizes the lifecycle command
+// "pnpm install" after its normal build authorization check. The parent
+// launches sh -c directly, so a PATH-only fix cannot find the bundled CLI.
+// Reuse the current, known bundled pnpm entrypoint for this exact stage;
+// never override arbitrary package scripts, explicit custom shells, build
+// authorization, or dependency resolution options.
+const PNPM_INTERRUPT_TRAP = "trap 'if [ \"$?\" -eq 130 ]; then trap - INT; kill -s INT $$; fi; trap \"trap - INT; kill -s INT $$\" INT' INT; "
+function bundledPnpmEntry() {
+  const arg = process.argv[1]
+  if (!arg || !path.isAbsolute(arg)) return null
+  let entry = privatePath(arg)
+  if (entry === root+'/bin/pnpm') {
+    try { entry = privatePath(fs.realpathSync(arg)) } catch { return null }
+  }
+  const allowed = ['pnpm.cjs','pnpm.mjs','pnpm.js']
+    .map(name => root+'/lib/node_modules/pnpm/bin/'+name)
+  return allowed.includes(entry) ? entry : null
+}
+function adaptPnpmPrepareInstall(command, argv=[], options={}) {
+  if (!active || options?.shell || !['sh','/bin/sh','/system/bin/sh'].includes(command)) return null
+  if (argv.length !== 2 || argv[0] !== '-c' ||
+      !['pnpm install',PNPM_INTERRUPT_TRAP+'pnpm install'].includes(argv[1])) return null
+  const env = options?.env
+  if (env?.npm_lifecycle_event !== 'pnpm-install' || env.npm_lifecycle_script !== 'pnpm install') return null
+  const cwd = typeof options.cwd === 'string' ? privatePath(options.cwd) : null
+  if (!cwd || !path.isAbsolute(cwd) || !inside(cwd,privateFiles) ||
+      typeof env.npm_package_json !== 'string' ||
+      privatePath(env.npm_package_json) !== cwd+'/package.json') return null
+  const entry = bundledPnpmEntry()
+  if (!entry) return null
+  // Direct argv dispatch retains cwd, stdio, process-group and cancellation
+  // semantics without reparsing shell text. The Node CLI receives the same
+  // environment/flags as the original approved nested install.
+  return adaptAndroidCommand(root+'/bin/node',[entry,'install'],options)
+}
+
 function defaultForkNode(execPath=process.execPath) {
   // Node launched by linker64 can report the linker as process.execPath.
   // Only repair implicit fork() targets, never explicit system executables.
@@ -153,7 +190,8 @@ if (active) {
   childProcess.spawn = function(command,args,options) {
     const argv = Array.isArray(args) ? args : []
     const opts = spawnOptions(args,options)
-    const adapted = !opts?.shell && adaptAndroidCommand(command,argv,opts)
+    const adapted = adaptPnpmPrepareInstall(command,argv,opts) ||
+      (!opts?.shell && adaptAndroidCommand(command,argv,opts))
     if (adapted) return nativeSpawn.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawn.apply(this,arguments)
   }
@@ -161,7 +199,8 @@ if (active) {
   childProcess.spawnSync = function(command,args,options) {
     const argv = Array.isArray(args) ? args : []
     const opts = spawnOptions(args,options)
-    const adapted = !opts?.shell && adaptAndroidCommand(command,argv,opts)
+    const adapted = adaptPnpmPrepareInstall(command,argv,opts) ||
+      (!opts?.shell && adaptAndroidCommand(command,argv,opts))
     if (adapted) return nativeSpawnSync.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawnSync.apply(this,arguments)
   }
@@ -224,4 +263,4 @@ if (active) {
   syncBuiltinESMExports()
 }
 
-module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand,defaultForkNode}
+module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand,adaptPnpmPrepareInstall,defaultForkNode}

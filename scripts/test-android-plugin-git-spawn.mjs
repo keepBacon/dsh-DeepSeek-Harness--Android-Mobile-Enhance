@@ -75,6 +75,48 @@ cp.exec(shellCommand,{cwd:'/tmp'},error=>{
  execCallback=true
  assert.equal(error.path,shell)
 })
+// pnpm 11.28.5 Git prepare stage uses spawn('sh', ['-c', trap + command])
+// rather than Node's default shell:true. Reproduce its actual lifecycle env.
+const oldArg=process.argv[1]
+process.argv[1]=p+'/lib/node_modules/pnpm/bin/pnpm.cjs'
+const prepareCwd=p+'/../home/.local/share/pnpm/store/v11/tmp/_tmp_fixture'
+const prepEnv={
+ npm_lifecycle_event:'pnpm-install',
+ npm_lifecycle_script:'pnpm install',
+ npm_package_json:prepareCwd+'/package.json',
+ CUSTOM:'kept'
+}
+const prepOptions={cwd:prepareCwd,env:prepEnv,detached:true,stdio:'pipe'}
+const trapPrefix="trap 'if [ \\"$?\\" -eq 130 ]; then trap - INT; kill -s INT $$; fi; trap \\"trap - INT; kill -s INT $$\\" INT' INT; "
+for(const shellName of ['sh','/bin/sh','/system/bin/sh']){
+ for(const body of ['pnpm install',trapPrefix+'pnpm install']){
+  const route=mod.adaptPnpmPrepareInstall(shellName,['-c',body],prepOptions)
+  assert.equal(route.command,shell)
+  assert.deepEqual(route.args,[p+'/libexec/dsh-mobile/android-exec.sh',
+   p+'/bin/node',process.argv[1],'install'])
+  assert.equal(route.options.cwd,prepareCwd)
+  assert.equal(route.options.detached,true)
+  assert.equal(route.options.stdio,'pipe')
+  assert.equal(route.options.env.CUSTOM,'kept')
+  assert.equal(route.options.env.GH_TOKEN,undefined)
+  assert.equal(route.options.env.NODE_OPTIONS,'--require='+p+'/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs')
+  assert.equal(prepOptions.env.NODE_OPTIONS,undefined)
+ }
+}
+for(const [sh,args,opts] of [
+ ['sh',['-c','pnpm install && echo unrelated'],prepOptions],
+ ['sh',['-c','pnpm install --ignore-scripts'],prepOptions],
+ ['sh',['-c','pnpm install'],{...prepOptions,shell:true}],
+ ['/custom/sh',['-c','pnpm install'],prepOptions],
+ ['sh',['-c','pnpm install'],{...prepOptions,env:{...prepEnv,npm_lifecycle_event:'prepare'}}],
+ ['sh',['-c','pnpm install'],{...prepOptions,env:{...prepEnv,npm_package_json:'/tmp/package.json'}}],
+ ['sh',['-c','pnpm install'],{...prepOptions,cwd:'/tmp'}]
+]) assert.equal(mod.adaptPnpmPrepareInstall(sh,args,opts),null)
+const nested=cp.spawnSync('sh',['-c',trapPrefix+'pnpm install'],prepOptions)
+assert.equal(nested.error?.path,shell)
+process.argv[1]='/tmp/not-bundled-pnpm.cjs'
+assert.equal(mod.adaptPnpmPrepareInstall('sh',['-c','pnpm install'],prepOptions),null)
+process.argv[1]=oldArg
 // pnpm/execa may give the same app path with the other Android user-0 alias.
 const alias=p.includes('/data/data/') ? p.replace('/data/data/','/data/user/0/') : p.replace('/data/user/0/','/data/data/')
 assert.deepEqual(mod.adaptAndroidCommand(alias+'/bin/git',['ls-remote','https://github.com/example/repo.git']).args,
