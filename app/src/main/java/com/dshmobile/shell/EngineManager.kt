@@ -1056,8 +1056,11 @@ class EngineManager(private val context: Context, private val pickToken: String?
     "build-blocked" -> if (result.pendingBuilds.isEmpty())
       "pnpm 阻止了安装期构建脚本。请只对可信插件授权其 prepare/install 脚本后重试。"
     else "pnpm 阻止了安装期构建脚本；可授权并重试：${result.pendingBuilds.joinToString(", ")}"
-    "git-runtime" -> "内置 Git 无法由 pnpm/Node 子进程执行。已阻止安装，避免更改插件配置；请使用包含 Git noexec 修复的新 APK。"
-    "network" -> "网络请求连续失败。已自动重试两次；检查 VPN、DNS、npm registry 或 GitHub 连通性。"
+    "git-runtime" -> "内置 Git 或其 HTTPS 子进程无法执行。请检查 Android Git 运行时，查看完整安装日志中的 spawn/exec 错误。"
+    "git-resolve" -> "Git 依赖解析失败。请核对仓库所有者、名称、分支及访问权限；如果地址正确，请查看完整 pnpm.log，区分 VPN/DNS、TLS 或 Git 子进程故障。"
+    "git-auth" -> "Git 拒绝认证或仓库访问。检查仓库是否公开、凭据是否有权限；不要把令牌写入安装地址。"
+    "tls" -> "Git/npm HTTPS 证书校验失败。检查系统日期、VPN 与信任证书配置；不要关闭 TLS 校验。"
+    "network" -> "网络请求失败。检查 VPN、DNS、npm registry 或 GitHub 连通性；原生安装器会对临时网络错误有限重试。"
     "not-found" -> "注册表或远程仓库未找到该插件。检查包名、仓库地址、分支或私有仓库凭据。"
     "no-matching-version" -> "没有匹配的插件版本。检查版本范围，或改用插件作者明确支持的版本。"
     "workspace-protocol" -> "该源码包仍引用 monorepo 的 workspace: 依赖。优先安装作者发布的 npm 包或 pnpm pack 生成的 .tgz。"
@@ -2412,9 +2415,11 @@ class EngineManager(private val context: Context, private val pickToken: String?
   private fun classifyPluginFailure(text: String, timedOut: Boolean = false): String? {
     if (timedOut) return "timeout"
     val rules = listOf(
-      "git-runtime" to Regex("""spawn git ENOENT|git ls-remote.*ENOENT|DSH_ANDROID_EXEC_NOT_FOUND.*git|Git 子进程执行失败""", RegexOption.IGNORE_CASE),
+      "git-runtime" to Regex("""spawn git ENOENT|git ls-remote.*ENOENT|DSH_ANDROID_EXEC_NOT_FOUND.*git|DSH_ANDROID_EXEC_PREFIX_MISSING|cannot exec git-remote|cannot run git-remote|Git 子进程执行失败""", RegexOption.IGNORE_CASE),
       "build-blocked" to Regex("""ERR_PNPM_IGNORED_BUILDS|Ignored build scripts|ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED|not in the ["']allowBuilds["'] allowlist""", RegexOption.IGNORE_CASE),
-      "not-found" to Regex("""ERR_PNPM_FETCH_404|\bE404\b|404 Not Found|Not Found - GET""", RegexOption.IGNORE_CASE),
+      "tls" to Regex("""SSL certificate|certificate verify failed|self.signed certificate|unable to get local issuer certificate|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT""", RegexOption.IGNORE_CASE),
+      "git-auth" to Regex("""Authentication failed|could not read Username|terminal prompts disabled|Permission denied \(publickey\)|HTTP 401|HTTP 403""", RegexOption.IGNORE_CASE),
+      "not-found" to Regex("""ERR_PNPM_FETCH_404|\bE404\b|404 Not Found|Not Found - GET|repository not found""", RegexOption.IGNORE_CASE),
       "no-matching-version" to Regex("""ERR_PNPM_NO_MATCHING_VERSION|\bETARGET\b|No matching version""", RegexOption.IGNORE_CASE),
       "disk-full" to Regex("""\bENOSPC\b|no space left on device""", RegexOption.IGNORE_CASE),
       "permission" to Regex("""\bEACCES\b|\bEPERM\b|permission denied""", RegexOption.IGNORE_CASE),
@@ -2424,6 +2429,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
       "unsupported-platform" to Regex("""ERR_PNPM_UNSUPPORTED_PLATFORM|Unsupported platform|notsup""", RegexOption.IGNORE_CASE),
       "engine" to Regex("""Unsupported engine|ERR_PNPM_BAD_ENGINE|EBADENGINE""", RegexOption.IGNORE_CASE),
       "native-build" to Regex("""node-gyp|gyp ERR|prebuild-install|node-pre-gyp|\.node(?:'|"|\s)|CMake Error""", RegexOption.IGNORE_CASE),
+      "git-resolve" to Regex("""ERR_PNPM_GIT_RESOLVE_FAILED|Failed to resolve git dependency|Could not resolve commit hash|remote ref .*not found""", RegexOption.IGNORE_CASE),
     )
     return rules.firstOrNull { it.second.containsMatchIn(text) }?.first
   }
