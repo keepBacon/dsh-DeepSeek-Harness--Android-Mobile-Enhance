@@ -1367,7 +1367,8 @@ class EngineManager(private val context: Context, private val pickToken: String?
     val log = try {
       if (engineLogFile.isFile) engineLogFile.readText() else ""
     } catch (_: Throwable) { "" }
-    val tail = if (log.length <= maxChars) log else log.takeLast(maxChars)
+    val safeLog = EngineProbe.redactStartupTokens(log)
+    val tail = if (safeLog.length <= maxChars) safeLog else safeLog.takeLast(maxChars)
     return buildString {
       append("DSH ").append(dshVersion())
       if (compatManifestFile.isFile) append(" · Android compat runtime")
