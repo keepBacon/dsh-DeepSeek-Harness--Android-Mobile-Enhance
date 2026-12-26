@@ -1,7 +1,9 @@
 name: Build DSH on GitHub (Android ARM64, no Termux)
 on:
   push:
-    branches: [main] # Upgrade branch builds require workflow_dispatch
+    # Build the reviewed upgrade candidate as a private Actions artifact.
+    # The publish job below remains main/manual-opt-in only.
+    branches: [main, 'feature/upgrade-dsh-v0.3.0-rc.4-android']
     paths:
       - '.github/workflows/build-arm64-dsh.yml'
       - 'scripts/ci-assemble-github-runtime.py'
@@ -45,6 +47,7 @@ on:
       - 'scripts/dsh-android-sandbox-runner.sh'
       - 'scripts/embed-termux-tools.sh'
       - 'scripts/android-runtime-patch.mjs'
+      - 'scripts/android-local-exclusive-link.mjs'
       - 'scripts/android-subagent-model-routing-patch.mjs'
       - 'scripts/android-subagent-fork-model-patch.mjs'
       - 'scripts/android-subagent-ui-presets-patch.mjs'
