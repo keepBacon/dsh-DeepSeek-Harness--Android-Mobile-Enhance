@@ -1,0 +1,134 @@
+name: DSH 175 versionCode 52 signed hotfix
+on:
+  push:
+    branches: ['release/dsh-rc4-versioncode-52']
+    paths: ['.github/workflows/release-rc4-versioncode-52.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  rebuild-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: dsh-android-0.3.0-rc.4-build-175-vc52
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Reuse verified build 175 runtime
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17893891308
+          merge-multiple: true
+          run-id: 51900374494
+          github-token: ${{ github.token }}
+          path: .
+      - name: Verify unchanged runtime and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.3.0-rc.4 --expected-commit 22a53e17f6b4c38096bfa655da76c46f2f9887b3
+          python3 - <<'PY'
+          import json, pathlib
+          d=json.loads(pathlib.Path('runtime-audit.json').read_text())
+          pathlib.Path('app/src/main/assets/runtime-version.txt').write_text('app=0.1.2\ndsh='+d['dsh_version']+'\nsha256='+d['runtime_sha256']+'\n')
+          PY
+      - name: Restore original validated DSH signing key
+        shell: bash
+        env:
+          DSH_LEGACY_DEBUG_KEYSTORE_B64: ${{ secrets.DSH_LEGACY_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-restore-legacy-keystore.py --expected-sha256 0dfb924793215056c19d413987c9858b8aa9d90604ffb18d60cfd75be0697792
+      - name: Build and sign versionCode 52
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=52
+          mkdir -p dist
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --out dist/DSH-ARM64-Signed-Upgrade-175-vc52.apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify package, versionCode 52, signing certificate and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-verify-current-apk.py \
+            --apk dist/DSH-ARM64-Signed-Upgrade-175-vc52.apk \
+            --snapshot app/src/main/assets/snapshot.tar.xz \
+            --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
+            --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
+            --version-code 52 \
+            --family-lock runtime-release-family.json \
+            --expected-dsh-version 0.3.0-rc.4
+      - name: Retrieve exact source APK for incremental download
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17893631595
+          merge-multiple: true
+          run-id: 51900374494
+          github-token: ${{ github.token }}
+          path: original
+      - name: Compare signing certificates and create verified xdelta patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          old=original/DSH-ARM64-Signed-Upgrade-175.apk
+          new=dist/DSH-ARM64-Signed-Upgrade-175-vc52.apk
+          echo "2140589b04b32653849ebf05886bb34cf5402c7c0cb969e40108a824a99e1a19  $old" | sha256sum -c -
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$signer" verify --print-certs "$old" | grep -F 'certificate SHA-256 digest:' > "$RUNNER_TEMP/old-signature"
+          "$signer" verify --print-certs "$new" | grep -F 'certificate SHA-256 digest:' > "$RUNNER_TEMP/new-signature"
+          diff -u "$RUNNER_TEMP/old-signature" "$RUNNER_TEMP/new-signature"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xdelta3
+          patch=dist/DSH-build175-to-vc52.xdelta
+          xdelta3 -e -s "$old" "$new" "$patch"
+          xdelta3 -d -s "$old" "$patch" "$RUNNER_TEMP/reconstructed.apk"
+          cmp "$new" "$RUNNER_TEMP/reconstructed.apk"
+          "$signer" verify "$RUNNER_TEMP/reconstructed.apk"
+          if [ "$(stat -c %s "$patch")" -ge "$(stat -c %s "$new")" ]; then rm "$patch"; fi
+          (cd dist && sha256sum *.apk && if compgen -G '*.xdelta' > /dev/null; then sha256sum *.xdelta; fi) > dist/SHA256SUMS.txt
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSH-ARM64-175-vc52
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Publish verified signed APK and delta as a prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+              --title "DSH Android 0.3.0-rc.4 - versionCode 52" \
+              --notes "Android versionCode 46 to 52. Same package ID, signer and verified runtime as build 175. Optional xdelta reconstructs the exact signed APK from the original build 175 APK (SHA256 2140589b04b32653849ebf05886bb34cf5402c7c0cb969e40108a824a99e1a19). Apply using xdelta3 -d -s OLD.apk PATCH.xdelta NEW.apk and verify SHA256SUMS.txt. The previous release remains unchanged."
+          fi
+          for attempt in 1 2 3 4; do
+            if gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"; then
+              id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+              gh api "repos/$GITHUB_REPOSITORY/releases/$id" > "$RUNNER_TEMP/published.json"
+              python3 - "$RUNNER_TEMP/published.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          a={a['name']:a for a in json.loads(pathlib.Path(sys.argv[1]).read_text())['assets']}
+          for p in pathlib.Path('dist').iterdir():
+              x=a[p.name]
+              assert x['size']==p.stat().st_size, p
+              assert x['digest']=='sha256:'+hashlib.file_digest(p.open('rb'),'sha256').hexdigest(), p
+          PY
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+              gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
