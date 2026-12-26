@@ -8,6 +8,7 @@
 const childProcess = require('node:child_process')
 const path = require('node:path')
 const {syncBuiltinESMExports} = require('node:module')
+const {fileURLToPath} = require('node:url')
 
 const prefix = process.env.TERMUX__PREFIX || process.env.PREFIX || ''
 const active = process.env.DSH_ANDROID_STANDALONE === '1' &&
@@ -32,10 +33,22 @@ const bundled = new Set([
 function inside(file, directory) {
   return file.startsWith(directory + '/')
 }
+// Android exposes user 0 through both /data/data and /data/user/0.
+// Compare aliases only for this app; never rewrite a different Android user.
+function privatePath(file) {
+  const normalized = path.normalize(file)
+  const alias = privateFiles.startsWith('/data/data/')
+    ? privateFiles.replace('/data/data/', '/data/user/0/')
+    : privateFiles.startsWith('/data/user/0/')
+      ? privateFiles.replace('/data/user/0/', '/data/data/') : ''
+  return alias && inside(normalized,alias)
+    ? privateFiles + normalized.slice(alias.length) : normalized
+}
 function matchGit(file) {
-  return active && typeof file === 'string' &&
-    (file === 'git' || file === binary ||
-     file === root + '/libexec/dsh/wrappers/git')
+  if (!active || typeof file !== 'string') return false
+  if (file === 'git') return true
+  const target = path.isAbsolute(file) ? privatePath(file) : file
+  return target === binary || target === root + '/libexec/dsh/wrappers/git'
 }
 function adaptGitCommand(file, argv=[]) {
   if (!matchGit(file)) return null
@@ -49,19 +62,62 @@ function targetFor(file, options) {
   // bridge deliberately strips PATH, so pass the absolute Termux entrypoint.
   if (!file.includes('/')) return bundled.has(file) ? root + '/bin/' + file : null
   if (path.isAbsolute(file)) {
-    const resolved = path.normalize(file)
+    const resolved = privatePath(file)
     return inside(resolved,privateFiles) ? resolved : null
   }
   // A workspace script under the app's private files directory is noexec too.
   // Resolve it against child cwd exactly as child_process would.
-  const cwd = options && typeof options.cwd === 'string' ? options.cwd : process.cwd()
-  const resolved = path.resolve(cwd,file)
+  const cwd = typeof options?.cwd === 'string' ? options.cwd
+    : options?.cwd instanceof URL && options.cwd.protocol === 'file:'
+      ? fileURLToPath(options.cwd) : process.cwd()
+  const resolved = privatePath(path.resolve(cwd,file))
   return inside(resolved,privateFiles) ? resolved : null
+}
+// execa/pnpm and plugin subprocesses can replace env instead of inheriting it.
+// Restore only non-secret runtime plumbing required by the linker bridge.
+// Do NOT restore credentials, proxy auth, tokens, or other caller-stripped env.
+function bridgeOptions(target, options, argv) {
+  if (!options?.env || typeof options.env !== 'object') return options
+  const env = {...options.env}
+  const defaults = {
+    TERMUX__PREFIX:root, PREFIX:root, DSH_ANDROID_STANDALONE:'1',
+    LD_LIBRARY_PATH:root+'/lib'
+  }
+  for (const [key,value] of Object.entries(defaults))
+    if (env[key] == null) env[key] = value
+  // A package manager started by a plugin must load this bridge in its own
+  // Node process as well. Do not reintroduce the parent's arbitrary Node flags.
+  const packageManager = /^(?:npm|npx|pnpm|pnpx)$/.test(path.basename(target)) &&
+    inside(target,root+'/bin') || target === root+'/bin/node' &&
+    typeof argv[0] === 'string' &&
+    inside(privatePath(argv[0]),root+'/lib/node_modules') &&
+    /\/(?:npm|pnpm)\/bin\//.test(privatePath(argv[0]))
+  if (packageManager && env.NODE_OPTIONS == null)
+    env.NODE_OPTIONS = '--require='+root+'/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs'
+  if (target === binary) {
+    for (const key of ['GIT_EXEC_PATH','GIT_TEMPLATE_DIR','GIT_CONFIG_SYSTEM',
+      'GIT_SSL_CAINFO','SSL_CERT_FILE','CURL_CA_BUNDLE','LD_PRELOAD',
+      'TERMUX_EXEC__SYSTEM_LINKER_EXEC__MODE','TERMUX_EXEC__EXECVE_CALL__INTERCEPT',
+      'TERMUX__ROOTFS','TERMUX_APP__DATA_DIR','TERMUX_APP__LEGACY_DATA_DIR'])
+      if (env[key] == null && process.env[key]) env[key] = process.env[key]
+    if (env.GIT_TERMINAL_PROMPT == null) env.GIT_TERMINAL_PROMPT = '0'
+  }
+  return {...options,env}
 }
 function adaptAndroidCommand(file, argv=[], options={}) {
   const target = targetFor(file,options)
   if (!target) return null
-  return {command:'/system/bin/sh',args:[bridge,target,...argv]}
+  return {command:'/system/bin/sh',args:[bridge,target,...argv],
+    options:bridgeOptions(target,options,argv)}
+}
+function defaultForkNode(execPath=process.execPath) {
+  // Node launched by linker64 can report the linker as process.execPath.
+  // Only repair implicit fork() targets, never explicit system executables.
+  return active && /^\/(?:system\/bin|apex\/com\.android\.runtime\/bin)\/linker64$/.test(execPath)
+    ? root+'/bin/node' : execPath
+}
+function spawnOptions(args, options) {
+  return Array.isArray(args) || args == null ? options : args
 }
 
 // exec()/execSync() normally invoke /bin/sh -c; Android's system shell is
@@ -96,38 +152,37 @@ if (active) {
   const nativeSpawn = childProcess.spawn
   childProcess.spawn = function(command,args,options) {
     const argv = Array.isArray(args) ? args : []
-    const opts = Array.isArray(args) ? options : args
+    const opts = spawnOptions(args,options)
     const adapted = !opts?.shell && adaptAndroidCommand(command,argv,opts)
-    if (adapted) return nativeSpawn.call(this,adapted.command,adapted.args,opts)
+    if (adapted) return nativeSpawn.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawn.apply(this,arguments)
   }
   const nativeSpawnSync = childProcess.spawnSync
   childProcess.spawnSync = function(command,args,options) {
     const argv = Array.isArray(args) ? args : []
-    const opts = Array.isArray(args) ? options : args
+    const opts = spawnOptions(args,options)
     const adapted = !opts?.shell && adaptAndroidCommand(command,argv,opts)
-    if (adapted) return nativeSpawnSync.call(this,adapted.command,adapted.args,opts)
+    if (adapted) return nativeSpawnSync.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawnSync.apply(this,arguments)
   }
   const nativeExecFile = childProcess.execFile
   childProcess.execFile = function(file,args,options,callback) {
     const argv = Array.isArray(args) ? args : []
-    const opts = Array.isArray(args) ? options : args
+    const opts = spawnOptions(args,options)
     const adapted = !opts?.shell && adaptAndroidCommand(file,argv,opts)
     if (!adapted) return nativeExecFile.apply(this,arguments)
     // Retain every documented overload, callback, cwd and environment.
-    if (Array.isArray(args))
-      return nativeExecFile.call(this,adapted.command,adapted.args,options,callback)
-    if (typeof args === 'function')
-      return nativeExecFile.call(this,adapted.command,adapted.args,args)
-    return nativeExecFile.call(this,adapted.command,adapted.args,args,options)
+    const cb = typeof args === 'function' ? args :
+      typeof options === 'function' ? options : callback
+    return nativeExecFile.call(this,adapted.command,adapted.args,
+      typeof adapted.options === 'object' && adapted.options !== null ? adapted.options : {},cb)
   }
   const nativeExecFileSync = childProcess.execFileSync
   childProcess.execFileSync = function(file,args,options) {
     const argv = Array.isArray(args) ? args : []
-    const opts = Array.isArray(args) ? options : args
+    const opts = spawnOptions(args,options)
     const adapted = !opts?.shell && adaptAndroidCommand(file,argv,opts)
-    if (adapted) return nativeExecFileSync.call(this,adapted.command,adapted.args,opts)
+    if (adapted) return nativeExecFileSync.call(this,adapted.command,adapted.args,adapted.options)
     return nativeExecFileSync.apply(this,arguments)
   }
   // Default Node exec() uses /bin/sh -c, which is unavailable on many
@@ -154,12 +209,12 @@ if (active) {
   const nativeFork = childProcess.fork
   childProcess.fork = function(modulePath,args,options) {
     const hasArgs = Array.isArray(args)
-    const opts = hasArgs ? options : args
-    const nodePath = opts?.execPath || process.execPath
+    const opts = spawnOptions(args,options)
+    const nodePath = opts?.execPath || defaultForkNode()
     const adapted = adaptAndroidCommand(nodePath,[],opts)
     if (!adapted || opts?.shell) return nativeFork.apply(this,arguments)
     const next = {
-      ...opts,
+      ...adapted.options,
       execPath: adapted.command,
       execArgv: [...adapted.args,...(opts?.execArgv || process.execArgv)]
     }
@@ -169,4 +224,4 @@ if (active) {
   syncBuiltinESMExports()
 }
 
-module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand}
+module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand,defaultForkNode}
