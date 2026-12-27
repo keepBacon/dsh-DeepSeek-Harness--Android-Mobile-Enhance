@@ -66,6 +66,23 @@ if [ "${DSH_ANDROID_STANDALONE:-}" = "1" ]; then
     }
     pnpx() { pnpm dlx "$@"; }
 
+    # pnpm's authorized lifecycle shell needs Node-based dependency CLIs in
+    # addition to the package manager itself. Only declared JavaScript bins
+    # are resolved from pnpm's saved .bin PATH; never execute arbitrary
+    # native files or interpret generated shell shims in this mode.
+    if [ "${DSH_ANDROID_PNPM_LIFECYCLE:-}" = "1" ]; then
+      _dsh_mobile_lifecycle_bin() {
+        local _dsh_entry
+        _dsh_entry="$(_dsh_mobile_node "$_dsh_mobile_prefix/libexec/dsh-mobile/dsh-android-lifecycle-bin.cjs" "$1")" || return $?
+        shift
+        _dsh_mobile_node "$_dsh_entry" "$@"
+      }
+      tsc() { _dsh_mobile_lifecycle_bin tsc "$@"; }
+      tsserver() { _dsh_mobile_lifecycle_bin tsserver "$@"; }
+      command_not_found_handle() { _dsh_mobile_lifecycle_bin "$@"; }
+      return 0
+    fi
+
     # Shell command lookup cannot use app-private usr/bin: execve there is
     # denied by Android W^X even when chmod +x succeeds. Expose names as Bash
     # functions so command -v/type and ordinary scripts see the same commands

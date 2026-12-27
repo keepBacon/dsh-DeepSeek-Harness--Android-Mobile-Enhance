@@ -36,6 +36,8 @@ on:
       - 'scripts/test-dsh-dev-tasks.mjs'
       - 'scripts/dsh-android-exec.sh'
       - 'scripts/dsh-android-plugin-git-spawn.cjs'
+      - 'scripts/dsh-android-lifecycle-bin.cjs'
+      - 'scripts/test-android-package-lifecycle.mjs'
       - 'scripts/test-android-plugin-git-spawn.mjs'
       - 'scripts/dsh-android-bash-env.sh'
       - 'scripts/dsh-android-python-subprocess.py'
@@ -115,6 +117,7 @@ jobs:
           python3 scripts/validate-ci-mobile-esm-closure.py
           python3 scripts/test-ci-termux-abi.py
           node scripts/test-android-plugin-git-spawn.mjs
+          node scripts/test-android-package-lifecycle.mjs
           python3 scripts/test-upgrade-android-addons.py
           python3 scripts/test-android-compiler-qemu-runtime.py
       - name: Build Android ARM64 runtime on GitHub runner (no Termux)
@@ -189,7 +192,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=54
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=55
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -210,7 +213,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 54 \
+            --version-code 55 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.3.0-rc.4
       - name: Create and verify direct APK / distribution ZIP

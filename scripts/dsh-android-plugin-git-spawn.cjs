@@ -147,6 +147,39 @@ function adaptPnpmPrepareInstall(command, argv=[], options={}) {
   return adaptAndroidCommand(root+'/bin/node',[entry,'install'],options)
 }
 
+// Package-manager lifecycle scripts have already passed pnpm's own build
+// authorization. Adapt only the actual bundled pnpm process and its exact
+// lifecycle shell invocation; preserve command text, cwd, stdio and signals.
+// Do not change approval policies or route unrelated explicit shells.
+function bundledNpmEntry() {
+  const arg = process.argv[1]
+  if (!arg || !path.isAbsolute(arg)) return null
+  let entry = privatePath(arg)
+  if (entry === root+'/bin/npm' || entry === root+'/bin/npx') {
+    try { entry = privatePath(fs.realpathSync(arg)) } catch { return null }
+  }
+  return ['npm-cli.js','npx-cli.js'].some(name=>entry===root+'/lib/node_modules/npm/bin/'+name)
+    ? entry : null
+}
+function adaptPnpmLifecycle(command, argv=[], options={}) {
+  if (!active || options?.shell || !['sh','/bin/sh','/system/bin/sh'].includes(command)) return null
+  if (argv.length !== 2 || argv[0] !== '-c' || !(bundledPnpmEntry() || bundledNpmEntry())) return null
+  const env = options?.env
+  const script = env?.npm_lifecycle_script
+  if (typeof env?.npm_lifecycle_event !== 'string' ||
+      !env.npm_lifecycle_event || typeof script !== 'string' || !script) return null
+  if (argv[1] !== script && argv[1] !== PNPM_INTERRUPT_TRAP+script) return null
+  const cwd = typeof options.cwd === 'string' ? privatePath(options.cwd) : null
+  if (!cwd || !path.isAbsolute(cwd) || !inside(cwd,privateFiles) ||
+      typeof env.npm_package_json !== 'string' ||
+      privatePath(env.npm_package_json) !== cwd+'/package.json') return null
+  return adaptShellCommand(argv[1],{
+    ...options,
+    env:{...env,DSH_ANDROID_PNPM_LIFECYCLE:'1',
+      DSH_ANDROID_PNPM_BIN_PATH:typeof env.PATH === 'string' ? env.PATH : ''}
+  })
+}
+
 function defaultForkNode(execPath=process.execPath) {
   // Node launched by linker64 can report the linker as process.execPath.
   // Only repair implicit fork() targets, never explicit system executables.
@@ -186,11 +219,19 @@ function adaptShellCommand(command, options={}) {
 }
 
 if (active) {
+  // When Android reports its system linker rather than the running Node
+  // executable, package tools such as esbuild see the wrong process.execPath.
+  // Correct only this known executable identity, leaving system commands and
+  // explicitly chosen custom Node paths untouched.
+  const actualNode = defaultForkNode()
+  if (actualNode !== process.execPath && fs.existsSync(actualNode))
+    process.execPath = actualNode
   const nativeSpawn = childProcess.spawn
   childProcess.spawn = function(command,args,options) {
     const argv = Array.isArray(args) ? args : []
     const opts = spawnOptions(args,options)
     const adapted = adaptPnpmPrepareInstall(command,argv,opts) ||
+      adaptPnpmLifecycle(command,argv,opts) ||
       (!opts?.shell && adaptAndroidCommand(command,argv,opts))
     if (adapted) return nativeSpawn.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawn.apply(this,arguments)
@@ -200,6 +241,7 @@ if (active) {
     const argv = Array.isArray(args) ? args : []
     const opts = spawnOptions(args,options)
     const adapted = adaptPnpmPrepareInstall(command,argv,opts) ||
+      adaptPnpmLifecycle(command,argv,opts) ||
       (!opts?.shell && adaptAndroidCommand(command,argv,opts))
     if (adapted) return nativeSpawnSync.call(this,adapted.command,adapted.args,adapted.options)
     return nativeSpawnSync.apply(this,arguments)
@@ -263,4 +305,4 @@ if (active) {
   syncBuiltinESMExports()
 }
 
-module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand,adaptPnpmPrepareInstall,defaultForkNode}
+module.exports = {adaptGitCommand,adaptAndroidCommand,adaptShellCommand,adaptPnpmPrepareInstall,adaptPnpmLifecycle,defaultForkNode}

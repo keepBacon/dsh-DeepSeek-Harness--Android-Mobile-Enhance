@@ -90,6 +90,7 @@ SCRIPT_MAP = {
     "dsh-android-sandbox-runner.sh": "android-sandbox-runner.sh",
     "dsh-android-exec.sh": "android-exec.sh",
     "dsh-android-plugin-git-spawn.cjs": "dsh-android-plugin-git-spawn.cjs",
+    "dsh-android-lifecycle-bin.cjs": "dsh-android-lifecycle-bin.cjs",
     "dsh-android-bash-env.sh": "android-bash-env.sh",
     "dsh-android-python-subprocess.py": "dsh-android-python-subprocess.py",
 }

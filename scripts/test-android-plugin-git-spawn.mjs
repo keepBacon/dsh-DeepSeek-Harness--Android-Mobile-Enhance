@@ -117,6 +117,43 @@ assert.equal(nested.error?.path,shell)
 process.argv[1]='/tmp/not-bundled-pnpm.cjs'
 assert.equal(mod.adaptPnpmPrepareInstall('sh',['-c','pnpm install'],prepOptions),null)
 process.argv[1]=oldArg
+// Both esbuild postinstall scripts and a multi-command prepare use the
+// same lifecycle contract. Preserve shell syntax and package-local PATH
+// without putting noexec directories directly on the system shell PATH.
+process.argv[1]=p+'/lib/node_modules/pnpm/bin/pnpm.cjs'
+const binPath=prepareCwd+'/node_modules/.bin:/system/bin'
+for(const [event,script] of [
+ ['postinstall','node install.js'],
+ ['prepare','tsc -p tsconfig.json && node scripts/copy-assets.mjs && node plugin-src/client/build.mjs'],
+ ['build','pnpm run build:client'],
+]){
+ const lifecycleOpts={...prepOptions,env:{...prepEnv,
+  npm_lifecycle_event:event,npm_lifecycle_script:script,PATH:binPath}}
+ for(const body of [script,trapPrefix+script]){
+  const result=mod.adaptPnpmLifecycle('/system/bin/sh',['-c',body],lifecycleOpts)
+  assert.equal(result.command,shell)
+  assert.deepEqual(result.args,[p+'/libexec/dsh-mobile/android-exec.sh',p+'/bin/bash','-c',body])
+  assert.equal(result.options.cwd,prepareCwd)
+  assert.equal(result.options.detached,true)
+  assert.equal(result.options.stdio,'pipe')
+  assert.equal(result.options.env.DSH_ANDROID_PNPM_LIFECYCLE,'1')
+  assert.equal(result.options.env.DSH_ANDROID_PNPM_BIN_PATH,binPath)
+  assert.equal(result.options.env.BASH_ENV,p+'/libexec/dsh-mobile/android-bash-env.sh')
+  assert.equal(result.options.env.CUSTOM,'kept')
+ }
+ const lifecycle=cp.spawnSync('/system/bin/sh',['-c',trapPrefix+script],lifecycleOpts)
+ assert.equal(lifecycle.error?.path,shell)
+ assert.equal(mod.adaptPnpmLifecycle('/custom/sh',['-c',script],lifecycleOpts),null)
+ assert.equal(mod.adaptPnpmLifecycle('sh',['-c',script+';echo extra'],lifecycleOpts),null)
+ assert.equal(mod.adaptPnpmLifecycle('sh',['-c',script],{...lifecycleOpts,env:{...lifecycleOpts.env,npm_package_json:'/tmp/package.json'}}),null)
+ process.argv[1]='/tmp/untrusted-pnpm.cjs'
+ assert.equal(mod.adaptPnpmLifecycle('sh',['-c',script],lifecycleOpts),null)
+ process.argv[1]=p+'/lib/node_modules/pnpm/bin/pnpm.cjs'
+}
+const esmNative=p+'/../home/store/node_modules/@esbuild/android-arm64/bin/esbuild'
+assert.deepEqual(mod.adaptAndroidCommand(esmNative,['--version']).args,
+ [p+'/libexec/dsh-mobile/android-exec.sh',require('node:path').normalize(esmNative),'--version'])
+process.argv[1]=oldArg
 // pnpm/execa may give the same app path with the other Android user-0 alias.
 const alias=p.includes('/data/data/') ? p.replace('/data/data/','/data/user/0/') : p.replace('/data/user/0/','/data/data/')
 assert.deepEqual(mod.adaptAndroidCommand(alias+'/bin/git',['ls-remote','https://github.com/example/repo.git']).args,
