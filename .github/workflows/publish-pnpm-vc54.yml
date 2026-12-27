@@ -1,0 +1,78 @@
+name: Publish verified DSH pnpm compatibility versionCode 54
+on:
+  push:
+    branches: ['release/dsh-rc4-pnpm-vc54']
+    paths: ['.github/workflows/publish-pnpm-vc54.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-pnpm-vc54
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: dsh-android-0.3.0-rc.4-pnpm-vc54
+      SOURCE_COMMIT: 30496c8b13adc44368b5ab4e20cdd21c5e971b8d
+    steps:
+      - name: Retrieve the verified signed APK from its pinned build
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17933524539
+          merge-multiple: true
+          run-id: 52003159053
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify provenance and exact APK checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52003159053" | jq -e --arg sha "$SOURCE_COMMIT" '.conclusion == "success" and .head_sha == $sha' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17933524539" | jq -e '.expired == false and .digest == "sha256:1d0e7664a64ab596afd8767548eaf347310f28193b085a6244e78e51e669cec2"' >/dev/null
+          test -s dist/DSH-ARM64-Signed-Upgrade-178.apk
+          test -s dist/SHA256SUMS.txt
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 2
+          cd dist
+          grep -E '^[0-9a-f]{64} [ *]DSH-ARM64-Signed-Upgrade-178\.apk$' SHA256SUMS.txt > apk.sha256
+          test "$(wc -l < apk.sha256)" -eq 1
+          sha256sum -c apk.sha256
+          mv DSH-ARM64-Signed-Upgrade-178.apk DSH-ARM64-Signed-Pnpm-vc54.apk
+          sha256sum DSH-ARM64-Signed-Pnpm-vc54.apk > SHA256SUMS.txt
+          rm apk.sha256
+          cat SHA256SUMS.txt
+      - name: Publish direct signed APK download as prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_COMMIT" --draft --prerelease --latest=false \
+            --title "DSH Android 0.3.0-rc.4 pnpm Git preparation fix (versionCode 54)" \
+            --notes "Verified full ARM64 APK, versionCode 54, original signing key. Fixes the nested pnpm install lifecycle command for Git-hosted plugins while preserving pnpm build authorization. Actions run 52003159053 passed runtime, APK and unit-test checks. Android device-level full plugin compilation is not yet verified."
+          for attempt in 1 2 3 4; do
+            if gh release upload "$RELEASE_TAG" dist/DSH-ARM64-Signed-Pnpm-vc54.apk dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"; then
+              id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+              gh api "repos/$GITHUB_REPOSITORY/releases/$id" > "$RUNNER_TEMP/release.json"
+              python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          release=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert release['draft'] and release['prerelease']
+          assets={a['name']:a for a in release['assets']}
+          for p in pathlib.Path('dist').iterdir():
+              a=assets[p.name]
+              assert a['size']==p.stat().st_size, p
+              with p.open('rb') as f:
+                  assert a['digest']=='sha256:'+hashlib.file_digest(f,'sha256').hexdigest(), p
+          PY
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+              gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
