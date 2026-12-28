@@ -173,11 +173,28 @@ function adaptPnpmLifecycle(command, argv=[], options={}) {
   if (!cwd || !path.isAbsolute(cwd) || !inside(cwd,privateFiles) ||
       typeof env.npm_package_json !== 'string' ||
       privatePath(env.npm_package_json) !== cwd+'/package.json') return null
-  return adaptShellCommand(argv[1],{
-    ...options,
-    env:{...env,DSH_ANDROID_PNPM_LIFECYCLE:'1',
-      DSH_ANDROID_PNPM_BIN_PATH:typeof env.PATH === 'string' ? env.PATH : ''}
-  })
+  // Do not depend on Bash's implicit BASH_ENV startup. Some shipped
+  // Android shell launchers enter sh-compatible/privileged modes that
+  // ignore it. The exact Node postinstall can use the working Node CLI
+  // directly, and other scripts explicitly source a POSIX startup file.
+  const lifecycleEnv={...env,TERMUX__PREFIX:root,PREFIX:root,
+    DSH_ANDROID_STANDALONE:'1',DSH_ANDROID_PNPM_LIFECYCLE:'1',
+    DSH_ANDROID_PNPM_BIN_PATH:typeof env.PATH === 'string' ? env.PATH : '',
+    DSH_ANDROID_LIFECYCLE_INIT:root+'/libexec/dsh-mobile/android-package-lifecycle.sh'}
+  lifecycleEnv.LD_LIBRARY_PATH ||= root+'/lib'
+  const requireFlag='--require='+root+'/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs'
+  if (!String(lifecycleEnv.NODE_OPTIONS||'').split(/\s+/).includes(requireFlag))
+    lifecycleEnv.NODE_OPTIONS=[lifecycleEnv.NODE_OPTIONS,requireFlag].filter(Boolean).join(' ')
+  delete lifecycleEnv.BASH_ENV
+  delete lifecycleEnv.LD_PRELOAD
+  if (env.npm_lifecycle_event==='postinstall' && script==='node install.js')
+    return adaptAndroidCommand(root+'/bin/node',['install.js'],{...options,env:lifecycleEnv})
+  // The fixed prefix has no package-supplied interpolation. The remainder
+  // is the same already-authorized lifecycle shell text, with its original
+  // quoting, conditional operators and pnpm interrupt handler unchanged.
+  return {command:'/system/bin/sh',
+    args:['-c','. "$DSH_ANDROID_LIFECYCLE_INIT" || exit $?;\n'+argv[1]],
+    options:{...options,shell:false,env:lifecycleEnv}}
 }
 
 function defaultForkNode(execPath=process.execPath) {

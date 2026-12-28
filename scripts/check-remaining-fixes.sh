@@ -179,7 +179,7 @@ must "$BG" 'snapshot-arm64.tar.xz'
 # The signed CI build and its verification must agree with that default.
 version_code="$(sed -nE 's/^[[:space:]]*versionCode = .* \?: ([0-9]+)$/\1/p' "$BG")"
 [[ "$version_code" =~ ^[0-9]+$ ]] || fail 'missing or ambiguous default versionCode'
-(( version_code >= 55 )) || fail 'default versionCode must not downgrade the published APK'
+(( version_code >= 56 )) || fail 'default versionCode must not downgrade the published APK'
 must "$ROOT/.github/workflows/build-arm64-dsh.yml" "-PdshUpgradeVersionCode=$version_code"
 must "$ROOT/.github/workflows/build-arm64-dsh.yml" "--version-code $version_code"
 must "$BG" 'dshUpgradeVersionCode'

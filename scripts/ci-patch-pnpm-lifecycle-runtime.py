@@ -9,10 +9,9 @@ import tarfile
 
 PATCHES = {
     "usr/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs": "scripts/dsh-android-plugin-git-spawn.cjs",
-    "usr/libexec/dsh-mobile/android-bash-env.sh": "scripts/dsh-android-bash-env.sh",
-    "usr/libexec/dsh-mobile/dsh-android-lifecycle-bin.cjs": "scripts/dsh-android-lifecycle-bin.cjs",
+    "usr/libexec/dsh-mobile/android-package-lifecycle.sh": "scripts/dsh-android-package-lifecycle.sh",
 }
-NEW = "usr/libexec/dsh-mobile/dsh-android-lifecycle-bin.cjs"
+NEW = "usr/libexec/dsh-mobile/android-package-lifecycle.sh"
 
 def digest(path):
     with path.open("rb") as src:
@@ -34,6 +33,13 @@ def patch_runtime(source, output, repo, expected_sha):
                 name = member.name.removeprefix("./")
                 if member.islnk() and member.linkname.removeprefix("./") in PATCHES:
                     raise ValueError("unexpected hardlink to lifecycle helper: " + name)
+                if name == "usr/bin/bash":
+                    if member.isfile():
+                        with src.extractfile(member) as payload:
+                            magic = payload.read(4)
+                        print("Original runtime bash kind:", "ELF" if magic == b"\x7fELF" else "script" if magic.startswith(b"#!") else "other")
+                    elif member.issym() or member.islnk():
+                        print("Original runtime bash kind: link")
                 if name not in updates:
                     if member.isfile():
                         with src.extractfile(member) as data:

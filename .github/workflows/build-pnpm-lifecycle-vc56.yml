@@ -1,0 +1,136 @@
+name: DSH 0.3.0-rc.4 complete package-lifecycle hotfix VC56
+on:
+  push:
+    branches: ['build/dsh-rc4-pnpm-lifecycle-vc56']
+    paths: ['.github/workflows/build-pnpm-lifecycle-vc56.yml', 'scripts/dsh-android-*.cjs', 'scripts/dsh-android-bash-env.sh', 'scripts/dsh-android-package-lifecycle.sh', 'scripts/test-android-package-lifecycle.mjs', 'scripts/ci-patch-pnpm-lifecycle-runtime.py']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: pnpm-lifecycle-vc56
+  cancel-in-progress: true
+jobs:
+  assemble-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Exercise nested pnpm, esbuild postinstall and compound Node/TypeScript lifecycle
+        run: |
+          set -euo pipefail
+          node scripts/test-android-plugin-git-spawn.mjs
+          node scripts/test-android-package-lifecycle.mjs
+          bash -n scripts/dsh-android-bash-env.sh
+          /bin/sh -n scripts/dsh-android-package-lifecycle.sh
+      - name: Reuse pinned verified build 179 runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 17980871024
+          run-id: 52119855899
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: .
+      - name: Patch only the two reviewed lifecycle helpers and verify runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52119855899" | jq -e '.conclusion == "success" and .head_sha == "b1eb5943b78279479c2b4d6969516e59dfcbce01"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17980871024" | jq -e '.expired == false and .digest == "sha256:89836761a81fe9232f599f9c7f692975ee7a68b230e1821b1d82b5ba12e162bb"' >/dev/null
+          mv app/src/main/assets/snapshot.tar.xz "$RUNNER_TEMP/verified-vc55-runtime.tar.xz"
+          python3 scripts/ci-patch-pnpm-lifecycle-runtime.py --source "$RUNNER_TEMP/verified-vc55-runtime.tar.xz" --output app/src/main/assets/snapshot.tar.xz --repo . --expected-sha256 ccbf3456da77978a64bbc92fe317eae5abd375b65f33269bf1e464b0b23cc5fd
+          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.3.0-rc.4 --expected-commit 22a53e17f6b4c38096bfa655da76c46f2f9887b3
+          python3 - <<'PY'
+          import json, pathlib
+          d=json.loads(pathlib.Path('runtime-audit.json').read_text())
+          pathlib.Path('app/src/main/assets/runtime-version.txt').write_text('app=0.1.2\ndsh='+d['dsh_version']+'\nsha256='+d['runtime_sha256']+'\n')
+          PY
+      - name: Restore original validated signing key
+        shell: bash
+        env:
+          DSH_LEGACY_DEBUG_KEYSTORE_B64: ${{ secrets.DSH_LEGACY_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-restore-legacy-keystore.py --expected-sha256 0dfb924793215056c19d413987c9858b8aa9d90604ffb18d60cfd75be0697792
+      - name: Run Android unit tests and build signed versionCode 56
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=56
+          mkdir -p dist
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --v4-signing-enabled false --ks "$HOME/.android/debug.keystore" \
+            --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --out dist/DSH-ARM64-Signed-Pnpm-Lifecycle-vc56.apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK package, signature, version and runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci-verify-current-apk.py \
+            --apk dist/DSH-ARM64-Signed-Pnpm-Lifecycle-vc56.apk \
+            --snapshot app/src/main/assets/snapshot.tar.xz \
+            --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
+            --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
+            --version-code 56 \
+            --family-lock runtime-release-family.json \
+            --expected-dsh-version 0.3.0-rc.4
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSH-ARM64-Pnpm-Lifecycle-vc56
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-vc56-unit-test-results
+          path: app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Publish verified full signed APK as a prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: dsh-android-0.3.0-rc.4-pnpm-lifecycle-vc56
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "DSH Android 0.3.0-rc.4 package lifecycle compatibility (versionCode 56)" \
+            --notes "Full signed ARM64 APK with original signing key. Directly dispatches the exact Node postinstall and explicitly initializes POSIX lifecycle shell functions instead of relying on Bash BASH_ENV. Preserves pnpm authorization, dependency policy, declared JS-bin checks and existing native execution constraints. Host regression fixtures and Android JVM unit tests passed. Physical Android ARM64 esbuild execution and full third-party plugin activation are not verified."
+          for attempt in 1 2 3 4; do
+            if gh release upload "$RELEASE_TAG" dist/DSH-ARM64-Signed-Pnpm-Lifecycle-vc56.apk dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"; then
+              id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+              gh api "repos/$GITHUB_REPOSITORY/releases/$id" > "$RUNNER_TEMP/release.json"
+              python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import hashlib, json, pathlib, sys
+          release=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert release['draft'] and release['prerelease']
+          assets={a['name']:a for a in release['assets']}
+          for p in pathlib.Path('dist').iterdir():
+              a=assets[p.name]
+              assert a['size']==p.stat().st_size, p
+              with p.open('rb') as f:
+                  assert a['digest']=='sha256:'+hashlib.file_digest(f,'sha256').hexdigest(), p
+          PY
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+              gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1

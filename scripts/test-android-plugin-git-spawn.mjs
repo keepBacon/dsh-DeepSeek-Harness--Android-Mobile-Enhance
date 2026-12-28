@@ -132,13 +132,19 @@ for(const [event,script] of [
  for(const body of [script,trapPrefix+script]){
   const result=mod.adaptPnpmLifecycle('/system/bin/sh',['-c',body],lifecycleOpts)
   assert.equal(result.command,shell)
-  assert.deepEqual(result.args,[p+'/libexec/dsh-mobile/android-exec.sh',p+'/bin/bash','-c',body])
+  if(event==='postinstall') {
+    assert.deepEqual(result.args,[p+'/libexec/dsh-mobile/android-exec.sh',p+'/bin/node','install.js'])
+  } else {
+    assert.deepEqual(result.args,['-c','. "$DSH_ANDROID_LIFECYCLE_INIT" || exit $?;\\n'+body])
+  }
   assert.equal(result.options.cwd,prepareCwd)
   assert.equal(result.options.detached,true)
   assert.equal(result.options.stdio,'pipe')
   assert.equal(result.options.env.DSH_ANDROID_PNPM_LIFECYCLE,'1')
   assert.equal(result.options.env.DSH_ANDROID_PNPM_BIN_PATH,binPath)
-  assert.equal(result.options.env.BASH_ENV,p+'/libexec/dsh-mobile/android-bash-env.sh')
+  assert.equal(result.options.env.BASH_ENV,undefined)
+  assert.equal(result.options.env.DSH_ANDROID_LIFECYCLE_INIT,p+'/libexec/dsh-mobile/android-package-lifecycle.sh')
+  assert.match(result.options.env.NODE_OPTIONS,/--require=/)
   assert.equal(result.options.env.CUSTOM,'kept')
  }
  const lifecycle=cp.spawnSync('/system/bin/sh',['-c',trapPrefix+script],lifecycleOpts)

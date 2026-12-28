@@ -92,6 +92,7 @@ SCRIPT_MAP = {
     "dsh-android-plugin-git-spawn.cjs": "dsh-android-plugin-git-spawn.cjs",
     "dsh-android-lifecycle-bin.cjs": "dsh-android-lifecycle-bin.cjs",
     "dsh-android-bash-env.sh": "android-bash-env.sh",
+    "dsh-android-package-lifecycle.sh": "android-package-lifecycle.sh",
     "dsh-android-python-subprocess.py": "dsh-android-python-subprocess.py",
 }
 

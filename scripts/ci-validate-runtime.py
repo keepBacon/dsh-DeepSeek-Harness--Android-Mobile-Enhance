@@ -98,6 +98,7 @@ REQUIRED = (
  'usr/libexec/dsh-mobile/dsh-android-plugin-git-spawn.cjs',
  'usr/libexec/dsh-mobile/dsh-android-lifecycle-bin.cjs',
  'usr/libexec/dsh-mobile/android-bash-env.sh',
+ 'usr/libexec/dsh-mobile/android-package-lifecycle.sh',
  'usr/libexec/dsh-mobile/dsh-android-python-subprocess.py',
  'usr/libexec/dsh-mobile/toolbox-mcp.mjs',
  'usr/libexec/dsh-mobile/dsh-inspector-tools.mjs',
