@@ -20,6 +20,7 @@ import { devTaskTools, devTaskCall, isDevTaskTool } from './dsh-dev-tasks.mjs'
 import { devRun, runForeground } from './dsh-dev-process.mjs'
 import { readWebPage, readPageTool } from './dsh-web-page-reader.mjs'
 import { createRequire } from 'node:module'
+import { existsSync } from 'node:fs'
 import { dirname, resolve, basename } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -28,7 +29,11 @@ import {
 
 const HERE=dirname(fileURLToPath(import.meta.url))
 const PREFIX=process.env.TERMUX__PREFIX||process.env.PREFIX||resolve(HERE,'../..')
-const requireFromDsh=createRequire(resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
+// The packaged SDK is isolated from the Host graph. Retain the original
+// resolver for Termux and older fixtures that still supply the SDK there.
+const toolboxPackage=resolve(PREFIX,'lib/dsh-mcp-tools/package.json')
+const requireFromDsh=createRequire(existsSync(toolboxPackage)
+ ?toolboxPackage:resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
 const MAX_TEXT=1024*1024
 const MAX_FILE=1024*1024*1024
 const MAX_READ_FILE=16*1024*1024

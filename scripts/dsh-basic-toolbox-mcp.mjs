@@ -16,7 +16,11 @@ import { chmod, copyFile, link, lstat, mkdir, readFile, readdir, readlink, realp
 
 const HERE=dirname(fileURLToPath(import.meta.url))
 const PREFIX=process.env.TERMUX__PREFIX||process.env.PREFIX||resolve(HERE,'../..')
-const requireFromDsh=createRequire(resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
+// The packaged SDK is isolated from the Host graph. Retain the original
+// resolver for Termux and older fixtures that still supply the SDK there.
+const toolboxPackage=resolve(PREFIX,'lib/dsh-mcp-tools/package.json')
+const requireFromDsh=createRequire(existsSync(toolboxPackage)
+ ?toolboxPackage:resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
 const MAX_OUTPUT=192*1024
 const MAX_FILE=1024*1024*1024
 const fileSchema={type:'object',properties:{path:{type:'string'}},required:['path'],additionalProperties:false}

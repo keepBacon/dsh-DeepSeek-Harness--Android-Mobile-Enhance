@@ -501,6 +501,31 @@ def overlay_sources(stage, source):
             raise ValueError("existing non-symlink wrapper " + command)
         os.symlink("../termux-wrapper", alias)
 
+def install_toolbox_sdk(stage, workspace):
+    """The current Host graph does not expose the v1 MCP server SDK.
+    Keep this dependency private to the two stdio toolboxes.
+    """
+    root = workspace / "mcp-toolbox-sdk"
+    root.mkdir()
+    name, version = "@modelcontextprotocol/sdk", "1.25.3"
+    (root / "package.json").write_text(json.dumps({
+        "name": "dsh-mobile-toolbox-runtime", "private": True,
+        "dependencies": {name: version},
+    }))
+    subprocess.run(["npm", "install", "--ignore-scripts", "--omit=dev",
+                    "--no-audit", "--no-fund", "--no-bin-links", "--package-lock=true"],
+                   cwd=root, check=True, timeout=240)
+    package = root / "node_modules" / name / "package.json"
+    manifest = json.loads(package.read_text())
+    if manifest["name"] != name or manifest["version"] != version:
+        raise ValueError("incorrect toolbox MCP SDK")
+    if any(root.rglob("*.node")):
+        raise ValueError("unexpected Linux native module in toolbox SDK")
+    lock = root / "package-lock.json"
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    shutil.copytree(root, stage / "usr/lib/dsh-mcp-tools", symlinks=True)
+    return {"version": version, "lockSha256": digest}
+
 def install_typescript(stage, workspace):
     archive = workspace / "typescript.tgz"
     # This pure-JavaScript dependency is required by the user's Code Engine AST.
@@ -645,6 +670,7 @@ def main():
         patch_web_fetch_limits(stage)
         stage_modsearch(stage, workspace)
         install_typescript(stage, workspace)
+        sdk_audit = install_toolbox_sdk(stage, workspace)
         pyright_audit = install_pyright(stage, workspace)
         install_luau_analysis_runtime(stage, workspace)
         # Use the runner's Node with the exact staged JS dependencies. The
@@ -668,6 +694,7 @@ def main():
             "upgradedDshFamily": family_audit,
             "androidPackageArchives": manifest,
             "pyright": pyright_audit,
+            "toolboxSdk": sdk_audit,
             "aptAbi": abi_report,
             "limits": "Native Android ELF loadability / WebUI still require device smoke",
         }, indent=2) + "\n")

@@ -3721,17 +3721,13 @@ class EngineManager(private val context: Context, private val pickToken: String?
       writeTextAtomic(file, text)
       val validation = validateProfileConfig(profile)
       if (!validation.ok) {
-        if (previous == null) {
-          if (file.exists() && !file.delete()) restored = false
-        } else writeTextAtomic(file, previous)
+        if (previous == null) file.delete() else writeTextAtomic(file, previous)
         return PluginCommandResult(false, validation.exitCode,
           "配置未通过 DSH 校验，已自动恢复上一版本。\n\n" + validation.output)
       }
       PluginCommandResult(true, 0, "配置已保存并通过 DSH 校验：${file.absolutePath}")
     } catch (t: Throwable) {
-      try { if (previous == null) {
-          if (file.exists() && !file.delete()) restored = false
-        } else writeTextAtomic(file, previous) } catch (_: Throwable) {}
+      try { if (previous == null) file.delete() else writeTextAtomic(file, previous) } catch (_: Throwable) {}
       PluginCommandResult(false, -3, t.message ?: t.javaClass.simpleName)
     }
   }
