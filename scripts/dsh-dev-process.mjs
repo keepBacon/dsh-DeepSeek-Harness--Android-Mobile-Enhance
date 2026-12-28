@@ -112,7 +112,7 @@ export async function runForeground(signal, budgetMs, task) {
  await acquire(combined)
  try {
   combined.throwIfAborted()
-  return await foreground.run(combined,task)
+  return await foreground.run(combined,task,combined)
  } finally {
   if(waiting.length) waiting.shift()()
   else running--

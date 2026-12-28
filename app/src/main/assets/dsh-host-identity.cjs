@@ -31,7 +31,7 @@ if (identityFile && process.env.DSH_ANDROID_SAFE_MODE !== '1' &&
   globalThis.fetch = modelFetch(globalThis.fetch)
 }
 
-function modelFetch(original, { headersMs = 90000, idleMs = 180000, retryMs = 350 } = {}) {
+function modelFetch(original, { headersMs = 90000, idleMs = 180000, listingIdleMs = 45000, retryMs = 350 } = {}) {
   const transient = new Set(['ECONNRESET','EAI_AGAIN','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET'])
   const timeout = stage => new DOMException('DSH model ' + stage + ' timeout', 'TimeoutError')
   return async function fetch(input, init) {
@@ -70,8 +70,14 @@ function modelFetch(original, { headersMs = 90000, idleMs = 180000, retryMs = 35
         response = await original(input, options)
       }
     } finally { clearTimeout(timer) }
-    if (!generation || !response.ok || !response.body ||
-        !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) return response
+    if (!response.ok || !response.body) return response
+    const contentType = response.headers.get('content-type') || ''
+    // Some gateways flush a 200 response then leave the model catalog
+    // stalled. A body failure must never re-enter the dispatch retry loop.
+    const catalog = listing && /^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(contentType)
+    const events = generation && /^text\/event-stream(?:\s*;|$)/i.test(contentType)
+    if (!catalog && !events) return response
+    const readTimeout = catalog ? listingIdleMs : idleMs
 
     // Time only outstanding reads. Pausing the consumer (e.g. background
     // WebView or slower downstream processing) is not a network stall.
@@ -79,7 +85,7 @@ function modelFetch(original, { headersMs = 90000, idleMs = 180000, retryMs = 35
     let pending
     const body = new ReadableStream({
       async pull(out) {
-        pending = setTimeout(() => control.abort(timeout('stream idle')),idleMs)
+        pending = setTimeout(() => control.abort(timeout(catalog ? 'catalog idle' : 'stream idle')),readTimeout)
         pending.unref?.()
         try {
           const chunk = await reader.read()

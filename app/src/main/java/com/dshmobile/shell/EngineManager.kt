@@ -2726,6 +2726,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
     profile: String,
     tail: List<String>,
     timeoutMinutes: Long = 15,
+    startedNs: Long = System.nanoTime(),
   ): PluginCommandResult {
     if (!nodeBin.isFile || !dshBin.isFile) {
       return PluginCommandResult(false, -1, "DSH 运行时尚未安装")
@@ -2748,8 +2749,16 @@ class EngineManager(private val context: Context, private val pickToken: String?
         nodeBin.absolutePath, "--expose-internals", dshBin.absolutePath,
         "plugin", "--profile", profile,
       ).apply { addAll(tail) }.toTypedArray()
+      val remaining = PluginRetryPolicy.remaining(startedNs, timeoutMinutes)
+      if (remaining == 0L) return PluginCommandResult(false, -2, "插件操作已超时", failureKind = "timeout")
       val process = startWithArgsToFile(args, pluginEnv(preloadBin), pluginLogFile)
-      val finished = process.waitFor(timeoutMinutes, TimeUnit.MINUTES)
+      val finished = try {
+        process.waitFor(remaining, TimeUnit.MILLISECONDS)
+      } catch (_: InterruptedException) {
+        process.destroyForcibly()
+        Thread.currentThread().interrupt()
+        return PluginCommandResult(false, -2, "插件操作已中断", failureKind = "interrupted")
+      }
       if (!finished) {
         process.destroyForcibly()
         val output = readPluginLog() + "\n操作超时（${timeoutMinutes} 分钟）"
@@ -2807,16 +2816,21 @@ class EngineManager(private val context: Context, private val pickToken: String?
     tail: List<String>,
     timeoutMinutes: Long = 15,
   ): PluginCommandResult {
-    var result = runPluginCommand(profile, tail, timeoutMinutes)
-    if (result.ok || result.failureKind != "network") return result
+    val startedNs = System.nanoTime()
+    var result = runPluginCommand(profile, tail, timeoutMinutes, startedNs)
+    if (result.ok || !PluginRetryPolicy.allow(result.failureKind, result.output)) return result
     val history = StringBuilder(result.output.trim())
     for ((attempt, delayMs) in listOf(2000L, 5000L).withIndex()) {
-      try { Thread.sleep(delayMs) } catch (_: InterruptedException) { break }
-      val retry = runPluginCommand(profile, tail, timeoutMinutes)
+      if (PluginRetryPolicy.remaining(startedNs, timeoutMinutes) <= delayMs) break
+      try { Thread.sleep(delayMs) } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        break
+      }
+      val retry = runPluginCommand(profile, tail, timeoutMinutes, startedNs)
       history.append("\n\n[Android compatibility] 网络失败，自动重试 ${attempt + 1}/2。\n")
       history.append(retry.output.trim())
       result = retry.copy(output = history.toString())
-      if (result.ok || result.failureKind != "network") break
+      if (retry.ok || !PluginRetryPolicy.allow(retry.failureKind, retry.output)) break
     }
     return result
   }

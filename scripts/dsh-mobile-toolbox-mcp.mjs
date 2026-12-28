@@ -156,7 +156,43 @@ async function runProcess(command,args=[],opts={}){
 }
 async function runStrict(bin,args,opts={}){const r=await runProcess(bin,args,opts);if(r.timedOut)throw new Error(bin+' timed out');if(r.exitCode!==0)throw new Error(bin+' failed ('+r.exitCode+'): '+(r.stderr||r.stdout||'unknown error').slice(0,MAX_OUTPUT));return(r.stdout+(r.stderr?'\n[stderr]\n'+r.stderr:'')).trim()}
 
-async function readTextFile(p){const f=await checkedPath(p);if(f.size>MAX_READ_FILE)throw new Error('text file exceeds 16 MiB');const data=await readFile(f.path);if(data.subarray(0,8192).includes(0))throw new Error('binary file: use binary/apk tools instead');return{...f,data,text:data.toString('utf8')}}
+async function readTextFile(p,signal){const f=await checkedPath(p);if(f.size>MAX_READ_FILE)throw new Error('text file exceeds 16 MiB');const data=await readFile(f.path,{signal});if(data.subarray(0,8192).includes(0))throw new Error('binary file: use binary/apk tools instead');return{...f,data,text:data.toString('utf8')}}
+// One pass, no array of all lines and no re-encoding of the accumulated
+// output on each line. Keep the legacy empty last line after a trailing LF.
+async function readLineRange(args,signal){
+ const file=await readTextFile(args.path,signal)
+ const source=file.text
+ const start=int(args.startLine,1,1,Number.MAX_SAFE_INTEGER)
+ const end=int(args.endLine,Number.MAX_SAFE_INTEGER,1,Number.MAX_SAFE_INTEGER)
+ const maxBytes=int(args.maxBytes,262144,1,MAX_TEXT)
+ let line=1,at=0,first=-1,last=0,used=0,count=0,full=false
+ for(;;){
+  const lf=source.indexOf('\n',at)
+  if(!full&&line>=start&&line<=end){
+   const stop=lf<0?source.length:lf>at&&source.charCodeAt(lf-1)===13?lf-1:lf
+   const charge=Buffer.byteLength(source.slice(at,stop))+(count?1:0)
+   if(used+charge>maxBytes)full=true
+   else{
+    if(first<0)first=at
+    last=stop
+    used+=charge
+    count++
+   }
+  }
+  if(lf<0)break
+  line++
+  at=lf+1
+  if((line&65535)===0){
+   await new Promise(resolve=>setImmediate(resolve))
+   signal?.throwIfAborted()
+  }
+ }
+ const requestedEnd=Number.isInteger(args.endLine)?end:line
+ if(requestedEnd<start)throw Error('endLine must be >= startLine')
+ const content=first<0?'':source.slice(first,last).replace(/\r\n/g,'\n')
+ return {path:file.path,size:file.size,startLine:start,endLine:start+Math.max(0,count-1),
+  totalLines:line,content,truncated:full||start+count-1<requestedEnd}
+}
 async function atomicWrite(target,content,{overwrite=false,createParents=false}={}){
  const requested=userPath(target)
  let parent=dirname(requested)
@@ -174,7 +210,49 @@ async function atomicWrite(target,content,{overwrite=false,createParents=false}=
  return{path,created:before===null,overwritten:before!==null,byteLength:Buffer.byteLength(content),sha256:sha256(content)}
 }
 function countOccurrences(haystack,needle){if(needle==='')throw new Error('oldText must not be empty');let count=0,pos=0;while(true){const i=haystack.indexOf(needle,pos);if(i<0)break;count++;pos=i+needle.length}return count}
-async function contextFor(path,lineNumber,n,cache){if(n<=0)return undefined;let lines=cache.get(path);if(lines===undefined){try{const s=await stat(path);if(!s.isFile()||s.size>4*1024*1024){cache.set(path,null);return undefined}lines=(await readFile(path,'utf8')).split(/\r?\n/);cache.set(path,lines)}catch{cache.set(path,null);return undefined}}if(lines===null)return undefined;const start=Math.max(0,lineNumber-1-n),end=Math.min(lines.length,lineNumber+n);return{startLine:start+1,lines:lines.slice(start,end)}}
+// rg groups hits by file. Cache just one buffer, and copy only the
+// requested lines so a short result cannot keep a large input buffer alive.
+async function contextFor(path,lineNumber,n,cache,signal){
+ if(n<=0)return
+ signal?.throwIfAborted()
+ if(cache.remaining<=0){cache.limited=true;return}
+ if(cache.path!==path){
+  cache.path=path
+  cache.data=null
+  cache.line=1
+  cache.at=0
+  try{
+   const info=await stat(path)
+   if(!info.isFile()||info.size>4*1024*1024)return
+   cache.data=await readFile(path,{signal})
+  }catch{signal?.throwIfAborted();return}
+ }
+ const data=cache.data
+ if(!data)return
+ const start=Math.max(1,lineNumber-n)
+ if(start<cache.line){cache.line=1;cache.at=0}
+ while(cache.line<start){
+  const lf=data.indexOf(10,cache.at)
+  if(lf<0)return
+  cache.at=lf+1
+  cache.line++
+ }
+ const lines=[]
+ let at=cache.at,used=0
+ for(let i=start;i<=lineNumber+n;i++){
+  const lf=data.indexOf(10,at)
+  const stop=lf<0?data.length:lf>at&&data[lf-1]===13?lf-1:lf
+  if(stop-at>16384||stop-at+used>cache.remaining){cache.limited=true;return}
+  const value=data.toString('utf8',at,stop)
+  used+=Buffer.byteLength(value)+1
+  if(used>cache.remaining){cache.limited=true;return}
+  lines.push(value)
+  if(lf<0)break
+  at=lf+1
+ }
+ cache.remaining-=used
+ return {startLine:start,lines}
+}
 
 function parseBadging(raw){const lines=raw.split(/\r?\n/);const out={permissions:[],features:[],nativeCode:[]};for(const line of lines){let m;if((m=line.match(/^package: name='([^']*)' versionCode='([^']*)' versionName='([^']*)'/))){out.packageName=m[1];out.versionCode=m[2];out.versionName=m[3]}else if((m=line.match(/^sdkVersion:'([^']*)'/)))out.minSdk=m[1];else if((m=line.match(/^targetSdkVersion:'([^']*)'/)))out.targetSdk=m[1];else if((m=line.match(/^application-label(?:-[^:]+)?:'([^']*)'/))&&!out.applicationLabel)out.applicationLabel=m[1];else if((m=line.match(/^launchable-activity: name='([^']*)'/)))out.launchableActivity=m[1];else if((m=line.match(/^uses-permission(?:-sdk-\d+)?: name='([^']*)'/)))out.permissions.push(m[1]);else if((m=line.match(/^uses-feature(?:-not-required)?: name='([^']*)'/)))out.features.push(m[1]);else if(line.startsWith('native-code:'))out.nativeCode=[...line.matchAll(/'([^']+)'/g)].map(x=>x[1])}out.permissions=[...new Set(out.permissions)];out.features=[...new Set(out.features)];out.nativeCode=[...new Set(out.nativeCode)];return out}
 function logcatEpoch(line){const m=line.match(/^\s*(\d+(?:\.\d+)?)\s+/);return m?Number(m[1]):null}
@@ -657,18 +735,12 @@ async function call(name,a={},signal){
     const data=JSON.parse(await readFile(metadata,'utf8'));
     return {name:data.name,version:data.version,description:data.description||'',main:data.main||'',exports:data.exports||null,dependencies:data.dependencies||{},readOnly:true,enabled:'unknown'};
   }
-  case 'fs_read': {
-   const f=await readTextFile(a.path),maxBytes=int(a.maxBytes,262144,1,MAX_TEXT),start=int(a.startLine,1,1,Number.MAX_SAFE_INTEGER),all=f.text.split(/\r?\n/),end=a.endLine==null?all.length:int(a.endLine,all.length,1,Number.MAX_SAFE_INTEGER)
-   if(end<start)throw new Error('endLine must be >= startLine')
-   const selected=all.slice(start-1,end);let content='',returnedLines=0,truncated=false
-   for(const line of selected){const next=(returnedLines?'\n':'')+line;if(Buffer.byteLength(content)+Buffer.byteLength(next)>maxBytes){truncated=true;break}content+=next;returnedLines++}
-   return{path:f.path,size:f.size,startLine:start,endLine:start+Math.max(0,returnedLines-1),totalLines:all.length,content,truncated:truncated||start+returnedLines-1<end}
-  }
+  case 'fs_read': return readLineRange(a,signal)
   case 'fs_list': {
    const d=await checkedDir(a.path||'.'),show=bool(a.showHidden,false),limit=int(a.maxEntries,500,1,2000),raw=await readdir(d.path,{withFileTypes:true});const filtered=raw.filter(e=>show||!e.name.startsWith('.')).sort((x,y)=>Number(y.isDirectory())-Number(x.isDirectory())||x.name.localeCompare(y.name));const slice=filtered.slice(0,limit);return{path:d.path,entries:slice.map(e=>({name:e.name,path:resolve(d.path,e.name),type:e.isDirectory()?'directory':e.isFile()?'file':e.isSymbolicLink()?'symlink':'other'})),truncated:filtered.length>slice.length,totalEntries:filtered.length}
   }
   case 'fs_search': {
-   const query=text(a.query,'query'),d=await checkedDir(a.path||'.'),limit=int(a.maxResults,80,1,200),context=int(a.contextLines,2,0,5),args=['--json','--line-number','--column','--color','never','--max-columns','1000','--max-filesize','16M'];if(!bool(a.regex,false))args.push('--fixed-strings');if(!bool(a.caseSensitive,true))args.push('--ignore-case');if(bool(a.showHidden,false))args.push('--hidden');if(a.glob!=null)args.push('--glob',text(a.glob,'glob',4096));args.push('--',query,d.path);const r=await runProcess('rg',args,{timeoutMs:15000,maxOutputBytes:MAX_SEARCH_OUTPUT});if(r.timedOut)throw new Error('rg timed out');if(r.exitCode!==0&&r.exitCode!==1)throw new Error('rg failed ('+r.exitCode+'): '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));const matches=[],cache=new Map();for(const line of r.stdout.split(/\r?\n/)){if(!line)continue;let event;try{event=JSON.parse(line)}catch{continue}if(event.type!=='match')continue;const data=event.data,path=data.path?.text;if(!path)continue;const sub=data.submatches?.[0];const item={path,line:data.line_number,column:(sub?.start??0)+1,text:(data.lines?.text||'').replace(/\r?\n$/,'')};const c=await contextFor(path,item.line,context,cache);if(c)item.context=c;matches.push(item);if(matches.length>=limit)break}return{query,path:d.path,matches,truncated:r.truncated||matches.length>=limit,stderr:r.stderr.trim()||undefined}
+   const query=text(a.query,'query'),d=await checkedDir(a.path||'.'),limit=int(a.maxResults,80,1,200),context=int(a.contextLines,2,0,5),args=['--json','--line-number','--column','--color','never','--max-columns','1000','--max-filesize','16M'];if(!bool(a.regex,false))args.push('--fixed-strings');if(!bool(a.caseSensitive,true))args.push('--ignore-case');if(bool(a.showHidden,false))args.push('--hidden');if(a.glob!=null)args.push('--glob',text(a.glob,'glob',4096));args.push('--',query,d.path);const r=await runProcess('rg',args,{timeoutMs:15000,maxOutputBytes:MAX_SEARCH_OUTPUT});if(r.timedOut)throw new Error('rg timed out');if(r.exitCode!==0&&r.exitCode!==1)throw new Error('rg failed ('+r.exitCode+'): '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));const matches=[],cache={remaining:MAX_OUTPUT,limited:false};for(const line of r.stdout.split(/\r?\n/)){if(!line)continue;let event;try{event=JSON.parse(line)}catch{continue}if(event.type!=='match')continue;const data=event.data,path=data.path?.text;if(!path)continue;const sub=data.submatches?.[0];const item={path,line:data.line_number,column:(sub?.start??0)+1,text:(data.lines?.text||'').replace(/\r?\n$/,'')};const c=await contextFor(path,item.line,context,cache,signal);if(c)item.context=c;matches.push(item);if(matches.length>=limit)break}return{query,path:d.path,matches,...(cache.limited?{contextTruncated:true}:{}),truncated:r.truncated||matches.length>=limit||cache.limited,stderr:r.stderr.trim()||undefined}
   }
   case 'fs_write': {const content=text(a.content,'content');return await atomicWrite(a.path,content,{overwrite:bool(a.overwrite,false),createParents:bool(a.createParents,false)})}
   case 'fs_patch': {
@@ -894,7 +966,7 @@ async function call(name,a={},signal){
  }
 }
 
-const foregroundNames=new Set(['command_run','git_log','git_status','git_diff'])
+const foregroundNames=new Set(['fs_read','fs_search','command_run','git_log','git_status','git_diff'])
 async function invoke(name,args,signal){
  const mutating=name==='command_run'||name==='fs_write'||name==='fs_patch'||name.startsWith('code_')
  if(mutating)invalidateWorkspaceReads()
@@ -909,7 +981,7 @@ async function dispatchToolCall(params,signal){
  try{
   signal?.throwIfAborted()
   const value=foregroundNames.has(name)
-   ?await runForeground(signal,58500,()=>invoke(name,args,signal))
+   ?await runForeground(signal,58500,active=>invoke(name,args,active))
    :await invoke(name,args,signal)
   const serialized=JSON.stringify(value)
   return{content:[{type:'text',text:serialized===undefined?'null':serialized}],structuredContent:value===undefined?null:value}

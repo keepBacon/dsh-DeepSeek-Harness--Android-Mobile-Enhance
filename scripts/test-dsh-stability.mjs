@@ -61,6 +61,24 @@ try {
  assert.deepEqual(order,Array.from({length:12},(_,i)=>i))
  console.log('MCP queue, cancellation, index paging and output boundaries OK')
 
+ const textPath=join(home,'lines.txt')
+ const lines=args=>dispatch({name:'fs_read',arguments:{path:textPath,...args}})
+ await writeFile(textPath,'甲\r\n😀\n\nx\r\n')
+ const page=(await lines({maxBytes:8})).structuredContent
+ assert.equal(page.content,'甲\n😀')
+ assert.equal(page.totalLines,5)
+ assert.equal(page.endLine,2)
+ assert.equal(page.truncated,true)
+ assert.equal((await lines({startLine:3,endLine:5})).structuredContent.content,'\nx\n')
+ assert.equal((await lines({startLine:2,maxBytes:3})).structuredContent.content,'')
+ await writeFile(textPath,'abcdefg\n'.repeat(24000))
+ const short=(await lines({})).structuredContent
+ assert.equal(short.content,'abcdefg\n'.repeat(24000))
+ assert.equal(short.truncated,false)
+ await writeFile(textPath,'\n'.repeat(450000))
+ assert.equal((await lines({startLine:450000})).structuredContent.totalLines,450001)
+ console.log('File window, byte limit and many-line fixtures OK')
+
  const url='https://example.invalid/v1/'
  const post={method:'POST',body:JSON.stringify({stream:true})}
  const reset=Object.assign(Error('reset'),{cause:{code:'ECONNRESET'}})
@@ -116,5 +134,24 @@ try {
   await assert.rejects(response.text(),/stream idle timeout/)
   assert.equal(submissions,1)
  } finally {local.closeAllConnections();local.close()}
- console.log('Host model request and SSE fault fixtures OK')
+ let catalogs=0
+ const catalogServer=createServer((request,response)=>{
+  catalogs++
+  response.writeHead(200,{'Content-Type':'application/json; charset=utf-8'})
+  response.write('{"data":[')
+  if(catalogs>1)response.end(']}')
+ })
+ await new Promise(resolve=>catalogServer.listen(0,'127.0.0.1',resolve))
+ try{
+  const target='http://127.0.0.1:'+catalogServer.address().port+'/v1/models'
+  const list=modelFetch((_,init)=>fetch(target,init),{listingIdleMs:80})
+  const hung=await list(url+'models')
+  await assert.rejects(hung.json(),/catalog idle timeout/)
+  assert.equal(catalogs,1,'never retry a partial response')
+  const recovered=await list(url+'models')
+  await sleep(110)
+  assert.deepEqual(await recovered.json(),{data:[]})
+  assert.equal(catalogs,2)
+ }finally{catalogServer.closeAllConnections();catalogServer.close()}
+ console.log('Host model catalog, request and SSE fault fixtures OK')
 } finally { clearTimeout(watchdog); await rm(home,{recursive:true,force:true}) }
