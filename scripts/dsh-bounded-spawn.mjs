@@ -3,16 +3,52 @@
 // No shell interpolation; argv boundaries are preserved.
 import { spawn } from 'node:child_process'
 
+// Grow only when needed. Once full, tail capture overwrites a ring in
+// place. Decode in chronological order so split UTF-8 sequences survive.
+function outputBuffer(cap, tail) {
+  let data = Buffer.alloc(0), size = 0, cursor = 0
+  return {
+    push(bytes) {
+      const overflow = size + bytes.length > cap
+      const needed = Math.min(cap, size + bytes.length)
+      if (needed > data.length) {
+        const next = Buffer.allocUnsafe(Math.min(cap, Math.max(needed, data.length * 2, 4096)))
+        data.copy(next, 0, 0, size)
+        data = next
+      }
+      if (!tail) {
+        bytes.copy(data, size, 0, needed - size)
+      } else if (bytes.length >= cap) {
+        bytes.copy(data, 0, bytes.length - cap)
+        cursor = 0
+      } else {
+        const first = Math.min(bytes.length, cap - cursor)
+        bytes.copy(data, cursor, 0, first)
+        if (first < bytes.length) bytes.copy(data, 0, first)
+        cursor = (cursor + bytes.length) % cap
+      }
+      size = needed
+      return overflow
+    },
+    toString() {
+      if (!tail || size < cap || cursor === 0) return data.toString('utf8', 0, size)
+      return Buffer.concat([data.subarray(cursor), data.subarray(0, cursor)]).toString('utf8')
+    },
+  }
+}
+
 export function boundedSpawn(command, args = [], opts = {}) {
   const started = Date.now()
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 30000
   const outputCap = Number.isFinite(opts.maxOutputBytes) && opts.maxOutputBytes > 0
-    ? opts.maxOutputBytes : 192 * 1024
+    ? Math.max(1, Math.floor(opts.maxOutputBytes)) : 192 * 1024
   const drainMs = 350
 
   return new Promise(resolve => {
     let child, finished = false, timedOut = false, cancelled = false, truncated = false
-    let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0), spawnError = null
+    const stdout = outputBuffer(outputCap, opts.captureTail === true)
+    const stderr = outputBuffer(outputCap, opts.captureTail === true)
+    let spawnError = null
     let timer = null, drainTimer = null, hardStopTimer = null
     const grouped = opts.killTree !== false && process.platform !== 'win32'
     const signal = opts.signal
@@ -76,21 +112,7 @@ export function boundedSpawn(command, args = [], opts = {}) {
     function capture(part, chunk) {
       const current = part === 'stdout' ? stdout : stderr
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      const room = Math.max(0, outputCap - current.length)
-      if (bytes.length > room) truncated = true
-      if (opts.captureTail === true) {
-        // Build failures appear at the end of a long compiler log. Preserve
-        // the tail while bounding each stream's in-memory buffer.
-        const next = bytes.length >= outputCap
-          ? bytes.subarray(bytes.length - outputCap)
-          : Buffer.concat([current, bytes]).subarray(-outputCap)
-        if (part === 'stdout') stdout = next
-        else stderr = next
-      } else if (room > 0) {
-        const next = Buffer.concat([current, bytes.subarray(0, room)])
-        if (part === 'stdout') stdout = next
-        else stderr = next
-      }
+      if (current.push(bytes)) truncated = true
       // Streaming observers always receive fresh bytes, even after the
       // bounded captured buffer fills. They must enforce their own caps.
       try { opts.onData?.(part, bytes) } catch {}

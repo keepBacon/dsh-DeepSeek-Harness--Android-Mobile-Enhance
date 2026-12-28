@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { androidToolLaunch } from './dsh-android-tool-spawn.mjs'
 import { boundedSpawn } from './dsh-bounded-spawn.mjs'
-import { devRun } from './dsh-dev-process.mjs'
+import { devRun, runForeground } from './dsh-dev-process.mjs'
 import { connect as netConnect } from 'node:net'
 import { createRequire } from 'node:module'
 import { dirname, resolve, relative, isAbsolute, sep } from 'node:path'
@@ -343,14 +343,17 @@ async function call(name,a={}){
  }
 }
 
-async function dispatchToolCall(params){
+async function dispatchToolCall(params,signal){
  const name=params?.name
  if(typeof name!=='string'||!name.trim())return{content:[{type:'text',text:'Invalid MCP tool name'}],isError:true,structuredContent:{error:'Invalid MCP tool name'}}
  const args=params?.arguments===undefined?{}:params.arguments
  if(!args||typeof args!=='object'||Array.isArray(args))return{content:[{type:'text',text:'MCP tool arguments must be a JSON object'}],isError:true,structuredContent:{error:'MCP tool arguments must be a JSON object'}}
  try{
-  const value=await call(name,args)
-  const serialized=JSON.stringify(value,null,2)
+  signal?.throwIfAborted()
+  const value=['gradle_run','npm_run','cmake_build','text_diff'].includes(name)
+   ?await runForeground(signal,298500,()=>call(name,args))
+   :await call(name,args)
+  const serialized=JSON.stringify(value)
   return{content:[{type:'text',text:serialized===undefined?'null':serialized}],structuredContent:value===undefined?null:value}
  }catch(error){
   const message=error instanceof Error?error.message:String(error)
@@ -370,7 +373,7 @@ async function selfTest(){
  if(malformed.isError!==true)throw new Error('MCP dispatch argument validation self-test failed')
  process.stdout.write('[DSH] Basic MCP toolbox self-test: OK ('+tools.length+' tools)\n')
 }
-async function main(){if(process.argv.includes('--self-test'))return selfTest();const{Server,StdioServerTransport,ListToolsRequestSchema,CallToolRequestSchema}=await sdk();const server=new Server({name:'dsh-basic-toolbox',version:'1.0.0'},{capabilities:{tools:{}}});server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));server.setRequestHandler(CallToolRequestSchema,async req=>dispatchToolCall(req.params));await server.connect(new StdioServerTransport())}
+async function main(){if(process.argv.includes('--self-test'))return selfTest();const{Server,StdioServerTransport,ListToolsRequestSchema,CallToolRequestSchema}=await sdk();const server=new Server({name:'dsh-basic-toolbox',version:'1.0.0'},{capabilities:{tools:{}}});server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));server.setRequestHandler(CallToolRequestSchema,async (req,extra)=>dispatchToolCall(req.params,extra?.signal));await server.connect(new StdioServerTransport())}
 export {call as basicToolCall}
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))
   main().catch(e=>{process.stderr.write('[dsh-basic-toolbox] '+(e?.stack||e?.message||String(e))+'\n');process.exitCode=1})

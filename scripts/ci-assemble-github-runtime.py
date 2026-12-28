@@ -647,6 +647,15 @@ def main():
         install_typescript(stage, workspace)
         pyright_audit = install_pyright(stage, workspace)
         install_luau_analysis_runtime(stage, workspace)
+        # Use the runner's Node with the exact staged JS dependencies. The
+        # Android node executable is not a Linux host binary.
+        prefix = str((stage / "usr").resolve())
+        test_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        test_env.update({"PREFIX": prefix, "TERMUX__PREFIX": prefix})
+        subprocess.run(["node", str(args.repo / "scripts/test-dsh-project-index.mjs")],
+                       check=True, env=test_env, timeout=180)
+        subprocess.run(["node", str(args.repo / "scripts/test-android-mcp-wire.mjs"),
+                        prefix, "--host-smoke"], check=True, env=test_env, timeout=90)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         # Keep symbolic links intact. Never dereference Android-only targets.
         with tarfile.open(args.output, "w:xz", preset=0) as archive:

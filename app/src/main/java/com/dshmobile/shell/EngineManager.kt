@@ -1056,6 +1056,7 @@ class EngineManager(private val context: Context, private val pickToken: String?
     "build-blocked" -> if (result.pendingBuilds.isEmpty())
       "pnpm 阻止了安装期构建脚本。请只对可信插件授权其 prepare/install 脚本后重试。"
     else "pnpm 阻止了安装期构建脚本；可授权并重试：${result.pendingBuilds.joinToString(", ")}"
+    "node-runtime" -> "安装脚本无法启动 node 或 pnpm。请检查内置运行时和安装脚本兼容性，重新下载依赖通常无效。"
     "git-runtime" -> "内置 Git 或其 HTTPS 子进程无法执行。请检查 Android Git 运行时，查看完整安装日志中的 spawn/exec 错误。"
     "git-resolve" -> "Git 依赖解析失败。请核对仓库所有者、名称、分支及访问权限；如果地址正确，请查看完整 pnpm.log，区分 VPN/DNS、TLS 或 Git 子进程故障。"
     "git-auth" -> "Git 拒绝认证或仓库访问。检查仓库是否公开、凭据是否有权限；不要把令牌写入安装地址。"
@@ -2416,9 +2417,17 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Classify pnpm failures using the same stable diagnostics as newer DSH plugin-manager builds. */
+  private fun withPluginWrite(operation: () -> PluginCommandResult): PluginCommandResult {
+    if (!PLUGIN_WRITE_LOCK.tryLock()) {
+      return PluginCommandResult(false, -4, "已有插件操作正在进行，请等待完成后再试。", failureKind = "plugin-busy")
+    }
+    return try { operation() } finally { PLUGIN_WRITE_LOCK.unlock() }
+  }
+
   private fun classifyPluginFailure(text: String, timedOut: Boolean = false): String? {
     if (timedOut) return "timeout"
     val rules = listOf(
+      "node-runtime" to Regex("""(?:\bnode|\bpnpm): (?:inaccessible or )?not found|spawn (?:node|pnpm) ENOENT""", RegexOption.IGNORE_CASE),
       "git-runtime" to Regex("""spawn git ENOENT|git ls-remote.*ENOENT|DSH_ANDROID_EXEC_NOT_FOUND.*git|DSH_ANDROID_EXEC_PREFIX_MISSING|cannot exec git-remote|cannot run git-remote|Git 子进程执行失败""", RegexOption.IGNORE_CASE),
       "build-blocked" to Regex("""ERR_PNPM_IGNORED_BUILDS|Ignored build scripts|ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED|not in the ["']allowBuilds["'] allowlist""", RegexOption.IGNORE_CASE),
       "tls" to Regex("""SSL certificate|certificate verify failed|self.signed certificate|unable to get local issuer certificate|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT""", RegexOption.IGNORE_CASE),
@@ -2646,7 +2655,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Persist explicit build-script approvals without running any script yet. */
-  fun approvePluginBuilds(names: List<String>, profile: String = "web"): PluginCommandResult {
+  fun approvePluginBuilds(names: List<String>, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { approvePluginBuildsLocked(names, profile) }
+
+  private fun approvePluginBuildsLocked(names: List<String>, profile: String): PluginCommandResult {
     // names originate from pnpm's exact allowBuilds diagnostic and are shown
     // to the user before this explicit approval action. Git keys may not have
     // been persisted to pnpm-workspace.yaml at all, so requiring a preexisting
@@ -2826,16 +2838,21 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Restore the package/lock manifests after a failed or build-blocked add. */
-  private fun restoreProfilePackageFiles(profile: String, snapshot: ProfilePackageSnapshot) {
+  private fun restoreProfilePackageFiles(profile: String, snapshot: ProfilePackageSnapshot): Boolean {
+    var restored = true
     val dir = profileDir(profile)
     for ((name, previous) in snapshot.files) {
       val file = File(dir, name)
       try {
-        if (previous == null) file.delete() else writeTextAtomic(file, previous)
+        if (previous == null) {
+          if (file.exists() && !file.delete()) restored = false
+        } else writeTextAtomic(file, previous)
       } catch (t: Throwable) {
+        restored = false
         Log.w(TAG, "restore profile package file failed: ${file.absolutePath}", t)
       }
     }
+    return restored
   }
 
   /**
@@ -2844,7 +2861,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
    * discovery, and a post-install DSH config validation that disables only the
    * newly-added incompatible bundle instead of leaving the Host unbootable.
    */
-  fun installPlugin(spec: String, profile: String = "web"): PluginCommandResult {
+  fun installPlugin(spec: String, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { installPluginLocked(spec, profile) }
+
+  private fun installPluginLocked(spec: String, profile: String): PluginCommandResult {
     val rawSpec = spec.trim()
     if (!safePluginToken(rawSpec)) return PluginCommandResult(false, -1, "插件地址无效")
     if (Regex("""^\.{1,2}(?:[/\\]|$)""").containsMatchIn(rawSpec)) {
@@ -2866,7 +2886,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
       if (result.failureKind == "build-blocked" && result.pendingBuilds.isEmpty()) {
         result = result.copy(pendingBuilds = pendingPluginBuilds(profile))
       }
-      restoreProfilePackageFiles(profile, packageSnapshot)
+      if (!restoreProfilePackageFiles(profile, packageSnapshot)) {
+        return result.copy(ok = false, exitCode = -5, failureKind = "rollback-failed",
+          output = result.output + "\n插件清单恢复不完整，请检查 profile 的 package.json 和 pnpm-lock.yaml。")
+      }
       val rollbackNote = "[Android compatibility] 安装未完成，已回滚 profile 的 package.json / pnpm-lock.yaml；下载缓存可保留供重试复用。"
       result = result.copy(output = listOf(result.output.trim(), rollbackNote).filter { it.isNotBlank() }.joinToString("\n\n"))
       return appendSpecNormalization(rawSpec, cleanSpec, result)
@@ -2876,7 +2899,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
     // before DSH tries to load a half-built TypeScript/git plugin.
     val pendingAfterAdd = pendingPluginBuilds(profile)
     if (pendingAfterAdd.isNotEmpty()) {
-      restoreProfilePackageFiles(profile, packageSnapshot)
+      if (!restoreProfilePackageFiles(profile, packageSnapshot)) {
+        return result.copy(ok = false, exitCode = -5, failureKind = "rollback-failed",
+          output = result.output + "\n插件清单恢复不完整，请检查 profile 的 package.json 和 pnpm-lock.yaml。")
+      }
       return appendSpecNormalization(rawSpec, cleanSpec, result.copy(
         ok = false,
         exitCode = 1,
@@ -3085,7 +3111,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
     } catch (_: Throwable) { emptyList() }
   }
 
-  fun updatePlugin(name: String, profile: String = "web"): PluginCommandResult {
+  fun updatePlugin(name: String, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { updatePluginLocked(name, profile) }
+
+  private fun updatePluginLocked(name: String, profile: String): PluginCommandResult {
     val clean = name.trim()
     if (!safePluginToken(clean)) return PluginCommandResult(false, -1, "插件名称无效")
     val wasEnabled = listPluginBundles(profile).firstOrNull { it.name == clean }?.enabled == true
@@ -3112,7 +3141,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Update every mutable dependency in the selected profile. */
-  fun updateAllPlugins(profile: String = "web"): PluginCommandResult {
+  fun updateAllPlugins(profile: String = "web"): PluginCommandResult =
+    withPluginWrite { updateAllPluginsLocked(profile) }
+
+  private fun updateAllPluginsLocked(profile: String): PluginCommandResult {
     var result = runPluginCommandWithRetry(profile, listOf("update"), timeoutMinutes = 25)
     if (!result.ok) return result
     val compatNotes = applyAndroidCodexModelPickerCompat(profile) +
@@ -3134,7 +3166,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
     }, failureKind = "profile-invalid")
   }
 
-  fun removePlugin(name: String, profile: String = "web"): PluginCommandResult {
+  fun removePlugin(name: String, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { removePluginLocked(name, profile) }
+
+  private fun removePluginLocked(name: String, profile: String): PluginCommandResult {
     val clean = name.trim()
     if (!safePluginToken(clean)) return PluginCommandResult(false, -1, "插件名称无效")
     return runPluginCommand(profile, listOf("remove", clean))
@@ -3476,7 +3511,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Toggle one installed bundle layer without removing its dependency. */
-  fun setBundleEnabled(name: String, enabled: Boolean, profile: String = "web"): PluginCommandResult {
+  fun setBundleEnabled(name: String, enabled: Boolean, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { setBundleEnabledLocked(name, enabled, profile) }
+
+  private fun setBundleEnabledLocked(name: String, enabled: Boolean, profile: String): PluginCommandResult {
     val clean = name.trim()
     if (!safePluginToken(clean)) return PluginCommandResult(false, -1, "插件名称无效")
     val manifest = profileManifest(profile)
@@ -3527,7 +3565,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Desktop-style recovery: keep first-party layers, disable every third-party bundle. */
-  fun disableThirdPartyBundles(profile: String = "web"): PluginCommandResult {
+  fun disableThirdPartyBundles(profile: String = "web"): PluginCommandResult =
+    withPluginWrite { disableThirdPartyBundlesLocked(profile) }
+
+  private fun disableThirdPartyBundlesLocked(profile: String): PluginCommandResult {
     val manifest = profileManifest(profile)
     if (!manifest.isFile) return PluginCommandResult(true, 0, "profile 尚未初始化，无需恢复")
     return try {
@@ -3577,7 +3618,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
     return firstPartyFailures >= 2
   }
 
-  fun recoverFromBootFailure(profile: String = "web"): PluginCommandResult {
+  fun recoverFromBootFailure(profile: String = "web"): PluginCommandResult =
+    withPluginWrite { recoverFromBootFailureLocked(profile) }
+
+  private fun recoverFromBootFailureLocked(profile: String): PluginCommandResult {
     val diag = engineDiagnostics(20_000)
     val permissionMismatch =
       diag.contains("composed sandbox and approval defaults match no preset", ignoreCase = true) ||
@@ -3661,7 +3705,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Save a config edit, validate it through DSH itself, and roll back on failure. */
-  fun saveProfilePatch(text: String, profile: String = "web"): PluginCommandResult {
+  fun saveProfilePatch(text: String, profile: String = "web"): PluginCommandResult =
+    withPluginWrite { saveProfilePatchLocked(text, profile) }
+
+  private fun saveProfilePatchLocked(text: String, profile: String): PluginCommandResult {
     if (text.length > 2 * 1024 * 1024) return PluginCommandResult(false, -1, "配置文件超过 2 MB")
     val file = profilePatchFile(profile)
     val existed = file.isFile
@@ -3674,13 +3721,17 @@ class EngineManager(private val context: Context, private val pickToken: String?
       writeTextAtomic(file, text)
       val validation = validateProfileConfig(profile)
       if (!validation.ok) {
-        if (previous == null) file.delete() else writeTextAtomic(file, previous)
+        if (previous == null) {
+          if (file.exists() && !file.delete()) restored = false
+        } else writeTextAtomic(file, previous)
         return PluginCommandResult(false, validation.exitCode,
           "配置未通过 DSH 校验，已自动恢复上一版本。\n\n" + validation.output)
       }
       PluginCommandResult(true, 0, "配置已保存并通过 DSH 校验：${file.absolutePath}")
     } catch (t: Throwable) {
-      try { if (previous == null) file.delete() else writeTextAtomic(file, previous) } catch (_: Throwable) {}
+      try { if (previous == null) {
+          if (file.exists() && !file.delete()) restored = false
+        } else writeTextAtomic(file, previous) } catch (_: Throwable) {}
       PluginCommandResult(false, -3, t.message ?: t.javaClass.simpleName)
     }
   }
@@ -3713,7 +3764,10 @@ class EngineManager(private val context: Context, private val pickToken: String?
   }
 
   /** Backup the current profile patch and replace it with an empty override. */
-  fun backupAndResetProfilePatch(profile: String = "web"): PluginCommandResult {
+  fun backupAndResetProfilePatch(profile: String = "web"): PluginCommandResult =
+    withPluginWrite { backupAndResetProfilePatchLocked(profile) }
+
+  private fun backupAndResetProfilePatchLocked(profile: String): PluginCommandResult {
     return try {
       val file = profilePatchFile(profile)
       file.parentFile?.mkdirs()
@@ -3746,8 +3800,13 @@ class EngineManager(private val context: Context, private val pickToken: String?
 
   private fun readPluginLog(): String {
     return try {
-      val text = pluginLogFile.readText()
-      if (text.length <= 96 * 1024) text else text.takeLast(96 * 1024)
+      java.io.RandomAccessFile(pluginLogFile, "r").use { log ->
+        val length = log.length()
+        val buffer = ByteArray(minOf(length, 384L * 1024).toInt())
+        log.seek(length - buffer.size)
+        log.readFully(buffer)
+        String(buffer, Charsets.UTF_8).takeLast(96 * 1024)
+      }
     } catch (_: Throwable) {
       ""
     }
@@ -3977,6 +4036,9 @@ class EngineManager(private val context: Context, private val pickToken: String?
     }
 
   companion object {
+    // All EngineManager instances use the same plugin log and pnpm store.
+    private val PLUGIN_WRITE_LOCK = java.util.concurrent.locks.ReentrantLock()
+
     private const val TAG = "dsh-engine"
 
     /** 进程级启动 CAS：跨 EngineManager 实例可见（双启动竞态防护）。 */

@@ -32,6 +32,7 @@ on:
       - 'scripts/dsh-bounded-spawn.mjs'
       - 'scripts/dsh-dev-process.mjs'
       - 'scripts/dsh-dev-tasks.mjs'
+      - 'scripts/test-dsh-stability.mjs'
       - 'scripts/test-dsh-dev-process.mjs'
       - 'scripts/test-dsh-dev-tasks.mjs'
       - 'scripts/dsh-android-exec.sh'
@@ -119,6 +120,12 @@ jobs:
           python3 scripts/test-ci-termux-abi.py
           node scripts/test-android-plugin-git-spawn.mjs
           node scripts/test-android-package-lifecycle.mjs
+          node scripts/test-dsh-stability.mjs
+          node scripts/test-dsh-bounded-spawn.mjs
+          node scripts/test-dsh-dev-process.mjs
+          node scripts/test-dsh-workspace-files.mjs
+          node scripts/test-android-mcp-startup-deadline.mjs
+          node scripts/test-android-sensenova-curl-transport.mjs
           python3 scripts/test-upgrade-android-addons.py
           python3 scripts/test-android-compiler-qemu-runtime.py
       - name: Build Android ARM64 runtime on GitHub runner (no Termux)
@@ -193,7 +200,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=56
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=57
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -214,7 +221,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 56 \
+            --version-code 57 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.3.0-rc.4
       - name: Create and verify direct APK / distribution ZIP
