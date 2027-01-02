@@ -2,6 +2,11 @@
 // self-contained: no extra dependencies, credentials or Android subprocesses.
 export function androidGithub(source) {
   if (typeof source !== 'string') return
+  // Only a direct root dependency may follow the default branch. A read-only
+  // binding, archive, branch, directory or manifest homepage cannot authorize it.
+  const direct = /^(?:github:|(?:git\+)?https:\/\/github\.com\/)([a-z0-9-]+)\/([a-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(source)
+  if (direct && !/^\.+$/.test(direct[2]))
+    return {repo:direct[1]+'/'+direct[2],file:'package.json',floating:true}
   source = source.replace(/^(?:(?:git\+)?ssh:\/\/git@github\.com\/|git@github\.com:|git:\/\/github\.com\/)/i, 'github:')
   const match = /^(?:github:|(?:git\+)?https:\/\/github\.com\/)([a-z0-9-]+)\/([a-z0-9_.-]+?)(?:\.git)?\/?#([^#]+)$/i.exec(source)
   if (!match || /^\.+$/.test(match[2])) return

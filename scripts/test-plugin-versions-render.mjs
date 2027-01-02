@@ -11,7 +11,7 @@ const jsx = require('react/jsx-runtime')
 const {renderToStaticMarkup} = require('react-dom/server')
 const client = readFileSync(join(process.argv[2],'dsh-client-ui-plugin-manager/lib/client.js'),'utf8')
 const noop = () => null
-const primitives = new Proxy({}, {get:()=>noop})
+const primitives = new Proxy({}, {get:(_,key)=>key==='Button'?({children,'aria-label':label,disabled})=>jsx.jsx('button',{'aria-label':label,disabled,children}):noop})
 let ui
 const window = {__ModuleLoader__:{load(mod) {
   ui = mod.factory(id => id === 'react' ? React : id === 'react/jsx-runtime' ? jsx : primitives)
@@ -57,4 +57,13 @@ for (const [update,source] of [['git',pkg.source+'#'+'a'.repeat(40)],['registry'
   assert.match(html,/data-plugin-versions/)
   assert.doesNotMatch(html,/name="repository"/)
 }
-console.log('React DOM rendered the plugin list and 17 detail views, including manual source inputs')
+const direct = {...pkg,update:'git'}
+const offer = {...listed,registry:listed.registry+'/commit/'+'b'.repeat(40)}
+const button = /<button aria-label="versionsUpdateLabel"/
+const html = page(direct,done(offer))
+assert.match(html,button)
+assert.doesNotMatch(html,/仅查询版本|name="repository"/)
+for(const versions of [[],[{...version,deprecated:'old'}],[{...version,incompatible:{version:version.version,runtimeVersion:'0.3.0-rc.4',requirements:{core:'^0.2.0'}}}]])
+  assert.doesNotMatch(page(direct,done({...offer,versions})),button)
+assert.doesNotMatch(page({...pkg,source:'link:/demo'},done(offer)),button)
+console.log('React DOM rendered plugin list, detail views and guarded GitHub update button')

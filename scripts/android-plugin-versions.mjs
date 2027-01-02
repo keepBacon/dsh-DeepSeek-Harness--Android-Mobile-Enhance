@@ -39,7 +39,7 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
     const api = 'https://api.github.com/repos/' + origin.repo
     // A read-only comparison need not resolve a rollback commit. HEAD also
     // works when anonymous requests to the API are rate limited.
-    if (!origin.sha) {
+    if (!origin.sha && !origin.floating) {
       let raw
       try {
         raw = await get('https://raw.githubusercontent.com/' + origin.repo + '/HEAD/' + origin.file,
@@ -51,11 +51,22 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
       }
       return githubPackage(raw, name, valid, 'https://github.com/' + origin.repo + '/blob/HEAD/' + origin.file)
     }
-    const head = (await get(api + '/commits/HEAD', signal, 128 * 1024, 'application/vnd.github.sha')).trim()
-    const sha = head.startsWith('{') ? JSON.parse(head).sha : head
+    let sha
+    try {
+      const head = (await get(api + '/commits/HEAD', AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+        128 * 1024, 'application/vnd.github.sha')).trim()
+      sha = head.startsWith('{') ? JSON.parse(head).sha : head
+    } catch (error) {
+      if (!origin.floating || signal.aborted) throw error
+      // Public Git smart HTTP advertises HEAD independently of the REST quota.
+      // Never install mutable HEAD if neither endpoint returns a full commit.
+      const refs = await get('https://github.com/' + origin.repo + '.git/info/refs?service=git-upload-pack',
+        AbortSignal.any([signal, AbortSignal.timeout(3500)]), 512 * 1024, 'application/x-git-upload-pack-advertisement')
+      sha = /^001e# service=git-upload-pack\n0000[0-9a-f]{4}([a-f0-9]{40}) HEAD\x00/i.exec(refs)?.[1]
+    }
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/i.test(sha)) throw new Error('Invalid GitHub commit')
     const registry = 'https://github.com/' + origin.repo + '/commit/' + sha
-    if (origin.sha.toLowerCase() === sha.toLowerCase()) return metadata(registry, {})
+    if (origin.sha?.toLowerCase() === sha.toLowerCase()) return metadata(registry, {})
     let raw
     try {
       raw = await get('https://raw.githubusercontent.com/' + origin.repo + '/' + sha + '/' + origin.file,
@@ -145,7 +156,9 @@ export function androidUpdateSource(pkg, list) {
   const prefix = 'https://github.com/' + origin.repo + '/commit/'
   if (!list.registry?.startsWith(prefix)) return
   const sha = list.registry.slice(prefix.length)
-  if (/^[a-f0-9]{40}$/i.test(sha)) return { kind: 'git', spec: pkg.source.replace(/([#&])[a-f0-9]{40}(?=&|$)/i, '$1' + sha) }
+  if (!/^[a-f0-9]{40}$/i.test(sha)) return
+  if (origin.floating) return {kind:'git', spec:'github:' + origin.repo + '#' + sha}
+  return { kind: 'git', spec: pkg.source.replace(/([#&])[a-f0-9]{40}(?=&|$)/i, '$1' + sha) }
 }
 export function androidChannel(installed, item) {
   if (!item.prerelease) return true

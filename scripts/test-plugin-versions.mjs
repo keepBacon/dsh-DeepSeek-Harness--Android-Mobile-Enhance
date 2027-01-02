@@ -191,6 +191,96 @@ if (process.argv[2]) {
   }
   Function('androidUpdateSource','return '+action).call(controller,api.androidUpdateSource)(name,rc.version)
   assert.deepEqual(dialogs,[[name,version,rc.version,{kind:'git',spec:pkg.source.replace(before,after)}]])
+  // Exercise the compiled updater with a disposable in-memory Git profile.
+  const demo = {name:'demo',version:'2.0.5',availability:'profile',source:'github:org/demo',installed:true,enabled:false}
+  const next = {name:'demo',version:'3.0.0',dsh:{bundle:{patch:'bundle.yaml'}}}
+  const checked = {...demo,update:'git'}
+  const pinned = demo.source+'#'+after
+  const resolver = api.androidVersionReader(async url => {
+    if (url.endsWith('/commits/HEAD')) return new Response('',{status:403})
+    if (url.endsWith('.git/info/refs?service=git-upload-pack'))
+      return new Response('001e# service=git-upload-pack\n00000040'+after+' HEAD\0multi_ack\n')
+    assert.equal(url,'https://raw.githubusercontent.com/org/demo/'+after+'/package.json')
+    return Response.json(next)
+  })
+  const compiled = key => {
+    const method = server.match(new RegExp('\\n([ \\t]+)((?:async )?'+key+'\\([^\\n]+\\) \\{[\\s\\S]+?\\n\\1\\})'))?.[2]
+    assert.ok(method,key)
+    return method
+  }
+  const fnOf = key => {
+    const value = server.match(new RegExp('(?:async )?function '+key+'\\([\\s\\S]+?\\n\\}'))?.[0]
+    assert.ok(value,key)
+    return value
+  }
+  const vars = { ...fixture, androidGithub:api.androidGithub, androidVersionLookup:resolver,
+    androidReplace:Symbol(), parseInstallSpec:spec=>({kind:'git',spec}),
+    FULL_COMMIT:/^[a-f0-9]{40}$/i, GIT_SHORTHAND_HOSTS:{github:'github.com'},
+    parsedForRegistry:spec=>({kind:'git',spec}), specPackageName:()=>undefined,
+    registryPlan:()=>[null], registryArguments:()=>[], checkGithubConnection:async()=>undefined,
+    chooseGitTransport:async parsed=>parsed.spec, resolveBundleDir:()=>'/plugins/demo',
+    assertBundlePlatform:()=>{}, bundlePatchPaths:()=>[], recordPendingBuilds:async()=>[],
+    managementError:e=>({diagnostic:e.message}), ManagementFailure:Error,
+    readProfileManifest:()=>({dependencies:{demo:recorded}}), bundleManifest:()=>disk,
+    [body.match(/v => (\w+)\.valid\(v\)/)[1]]:{valid,gt:(a,b)=>a>b}
+  }
+  delete vars.updateRefusal
+  const host = Function(...Object.keys(vars),
+    ['updateRefusal','pinnedGitOrigin','androidRepairReplacement'].map(fnOf).join('\n')+
+    '\nreturn ({'+['listing','listVersions','planGitUpdate','updateBundle','installBundle'].map(compiled).join(',')+'})'
+  )(...Object.values(vars))
+  let disk = demo, recorded = demo.source, failure = false, repairs = 0, adds = 0
+  Object.assign(host,{
+    profile:{dir:'/test'}, abort:new AbortController(), packageOperations:new Set(), installedFrom:new Map(),
+    readBundles:()=>[demo], versionListLimit:10, versionLookupConcurrency:2, registryFor:()=>null,
+    ownerContext:{get:()=>({})}, registries:async()=>({}),
+    change:async (run,result)=>{result.application=await run(result);return result},
+    readRestoredFiles:async()=>new Map([['/test/pnpm-lock.yaml','locked']]),
+    restoreFiles:async()=>{recorded=demo.source},
+    async runPnpm(args,signal,id,expected){
+      if(args[0]==='install'){
+        assert.deepEqual(args,['install','--offline','--frozen-lockfile','--ignore-scripts'])
+        repairs++
+        disk=demo
+        return {exitCode:0}
+      }
+      adds++
+      assert.deepEqual(args,['add',pinned])
+      assert.deepEqual(expected,{name:'demo',version:'3.0.0'})
+      recorded=pinned
+      disk=next
+      return failure ? {exitCode:1,output:'interrupted'} : {exitCode:0}
+    }
+  })
+  assert.deepEqual(host.listing()[0],checked)
+  const offer = await host.listVersions('demo',{})
+  assert.equal(offer.versions[0].version,next.version)
+  const git = {kind:'git',spec:pinned}
+  for(const source of [demo.source,'git+https://github.com/org/demo.git','https://github.com/org/demo'])
+    assert.deepEqual(api.androidUpdateSource({...checked,source},offer),git)
+  const nativeController = {...controller,getSnapshot:()=>({packages:[checked],versions:{demo:{phase:'done',list:offer}}})}
+  Function('androidUpdateSource','return '+action).call(nativeController,api.androidUpdateSource)('demo',next.version)
+  assert.deepEqual(dialogs.at(-1),['demo',demo.version,next.version,git])
+  for(const spec of [demo.source,'github:other/demo#'+after,pinned+'&path:pkg',demo.source+'#main'])
+    assert.equal((await host.updateBundle('demo',next.version,{spec})).step,'check')
+  assert.equal((await host.updateBundle('demo',demo.version,git)).step,'check')
+  recorded='link:/other'
+  assert.equal((await host.updateBundle('demo',next.version,git)).result.application,'failed')
+  assert.equal(adds,0)
+  recorded=demo.source
+  failure=true
+  const failed=await host.updateBundle('demo',next.version,git)
+  assert.equal(failed.result.error.diagnostic,'interrupted')
+  assert.equal(recorded,demo.source)
+  assert.equal(repairs,1)
+  assert.equal(disk,demo)
+  failure=false
+  const updated=await host.updateBundle('demo',next.version,git)
+  assert.equal(updated.result.application,'restart-required',JSON.stringify(updated))
+  assert.equal(updated.result.enabled,false)
+  assert.equal(updated.result.version,'3.0.0')
+  assert.equal(recorded,pinned)
+  console.log('Compiled GitHub update: discovery, confirmation, source checks, recovery and replacement passed')
   const method = client.match(/checkVersions\(packageName\)\{const inFlight=.+?(?=async checkAllVersions\()/)?.[0]
   assert.ok(method,'Expected controller version check')
   const checks = []
