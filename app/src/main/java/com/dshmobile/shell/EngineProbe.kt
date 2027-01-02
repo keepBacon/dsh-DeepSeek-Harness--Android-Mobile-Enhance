@@ -1,6 +1,7 @@
 package com.dshmobile.shell
 
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import org.json.JSONObject
 
@@ -9,23 +10,39 @@ object EngineProbe {
 
   const val ENGINE_URL = "http://127.0.0.1:3080"
   private const val AUTH_CHALLENGE = "dsh web authentication required;"
+  // Deliberately invalid, never derived from a real credential. Since DSH 0.3,
+  // the token-auth middleware handles a root request with this query before the
+  // generic Web Gateway admission path (whose bare-root 401 is not distinctive).
+  private const val INVALID_PROBE_TOKEN = "dsh-android-readiness-probe-invalid"
   private const val MAX_PROBE_BODY = 16 * 1024
+  private val STARTUP_TOKEN_URL = Regex("""(?i)(https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/\?token=)[^\s]+""")
+
+  /** Redact before truncating diagnostics, so a long token cannot leak at the tail boundary. */
+  internal fun redactStartupTokens(log: String): String =
+    STARTUP_TOKEN_URL.replace(log) { it.groupValues[1] + "[redacted]" }
+
+  internal fun probeUrl(origin: String): URL = URL(origin.trimEnd('/') + "/?token=" + INVALID_PROBE_TOKEN)
 
   /**
-   * One-shot DSH identity + reachability probe. Safe on any background thread.
-   * DSH 0.1.5-rc.2 answers an unauthenticated root GET with a distinctive 401
-   * challenge. Older builds may answer the actual HTML; those are accepted
-   * only when the body contains DSH-specific markers.
+   * One-shot DSH identity + reachability probe. Never redeems the real startup
+   * token, creates a browser session, follows a redirect or relaxes Host auth.
+   * Older DSH builds can still identify via their original challenge or HTML.
    */
-  fun check(timeoutMs: Int = 800): JSONObject {
+  fun check(timeoutMs: Int = 800): JSONObject = checkEndpoint(probeUrl(ENGINE_URL), timeoutMs)
+
+  internal fun checkEndpoint(endpoint: URL, timeoutMs: Int): JSONObject {
+    var connection: HttpURLConnection? = null
     return try {
-      val conn = URL(ENGINE_URL).openConnection() as HttpURLConnection
+      val conn = endpoint.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+      connection = conn
       conn.connectTimeout = timeoutMs
       conn.readTimeout = timeoutMs
       conn.requestMethod = "GET"
       conn.instanceFollowRedirects = false
       conn.setRequestProperty("Accept", "text/html,text/plain;q=0.9")
       conn.setRequestProperty("Cache-Control", "no-store")
+      // Keep the identity check independent of any process-wide CookieHandler.
+      conn.setRequestProperty("Cookie", "")
       val start = System.currentTimeMillis()
       val code = conn.responseCode
       val contentType = conn.contentType.orEmpty()
@@ -42,7 +59,6 @@ object EngineProbe {
           String(buffer, 0, offset, Charsets.UTF_8)
         }.orEmpty()
       } catch (_: Throwable) { "" }
-      conn.disconnect()
 
       val authenticatedChallenge = code == 401 && body.startsWith(AUTH_CHALLENGE)
       val legacyHtml = code == 200 && contentType.contains("text/html", ignoreCase = true) &&
@@ -57,6 +73,8 @@ object EngineProbe {
         .apply { if (!running) put("error", "port 3080 responded but did not identify as DSH") }
     } catch (e: Exception) {
       JSONObject().put("running", false).put("verifiedDsh", false).put("error", e.message ?: "unknown")
+    } finally {
+      connection?.disconnect()
     }
   }
 }

@@ -7,7 +7,7 @@ import { codeAstTools, codeAstCall } from './dsh-code-engine-ast.mjs'
 import { codeWorkflowTools, codeWorkflowCall } from './dsh-code-engine-workflow.mjs'
 import { luaTools, luaCall } from './dsh-lua-tools.mjs'
 import { inspectorTools, inspectorCall, isInspectorTool } from './dsh-inspector-tools.mjs'
-import { workspaceTools, workspaceCall, isWorkspaceTool } from './dsh-project-index.mjs'
+import { invalidateWorkspaceReads, workspaceTools, workspaceCall, isWorkspaceTool } from './dsh-project-index.mjs'
 import { lspTools, lspCall, isLspTool } from './dsh-workspace-lsp.mjs'
 import { projectFileTools, projectFileCall, isProjectFileTool } from './dsh-workspace-files.mjs'
 import { projectBuildTools, projectBuildCall, isProjectBuildTool } from './dsh-project-build.mjs'
@@ -17,9 +17,10 @@ import { androidToolLaunch } from './dsh-android-tool-spawn.mjs'
 import { probeToolchain, probePythonBuildChild } from './dsh-toolchain-probe.mjs'
 import { boundedSpawn } from './dsh-bounded-spawn.mjs'
 import { devTaskTools, devTaskCall, isDevTaskTool } from './dsh-dev-tasks.mjs'
-import { devRun } from './dsh-dev-process.mjs'
+import { devRun, runForeground } from './dsh-dev-process.mjs'
 import { readWebPage, readPageTool } from './dsh-web-page-reader.mjs'
 import { createRequire } from 'node:module'
+import { existsSync } from 'node:fs'
 import { dirname, resolve, basename } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -28,7 +29,11 @@ import {
 
 const HERE=dirname(fileURLToPath(import.meta.url))
 const PREFIX=process.env.TERMUX__PREFIX||process.env.PREFIX||resolve(HERE,'../..')
-const requireFromDsh=createRequire(resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
+// The packaged SDK is isolated from the Host graph. Retain the original
+// resolver for Termux and older fixtures that still supply the SDK there.
+const toolboxPackage=resolve(PREFIX,'lib/dsh-mcp-tools/package.json')
+const requireFromDsh=createRequire(existsSync(toolboxPackage)
+ ?toolboxPackage:resolve(PREFIX,'lib/node_modules/@deepseek-ai/dsh/package.json'))
 const MAX_TEXT=1024*1024
 const MAX_FILE=1024*1024*1024
 const MAX_READ_FILE=16*1024*1024
@@ -55,7 +60,7 @@ const tools=[...codeTools,...codeV3Tools,...codeV4Tools,...codeAstTools,...codeW
  {name:'fs_search',description:'Search source/text with embedded ripgrep and return structured path/line/column matches. Literal, case-sensitive search is the default; regex and context are optional.',inputSchema:{type:'object',properties:{query:{type:'string'},path:{type:'string',default:'.'},glob:{type:'string'},regex:{type:'boolean',default:false},caseSensitive:{type:'boolean',default:true},showHidden:{type:'boolean',default:false},maxResults:{type:'integer',minimum:1,maximum:200,default:80},contextLines:{type:'integer',minimum:0,maximum:5,default:2}},required:['query'],additionalProperties:false}},
  {name:'fs_write',description:'Create or replace one UTF-8 text file atomically. Existing files require overwrite=true; parent creation is opt-in.',inputSchema:{type:'object',properties:{path:{type:'string'},content:{type:'string'},overwrite:{type:'boolean',default:false},createParents:{type:'boolean',default:false}},required:['path','content'],additionalProperties:false}},
  {name:'fs_patch',description:'Safely patch a text file by exact oldText -> newText replacement. Defaults to exactly one occurrence and supports dryRun.',inputSchema:{type:'object',properties:{path:{type:'string'},oldText:{type:'string'},newText:{type:'string'},expectedOccurrences:{type:'integer',minimum:1,maximum:100,default:1},dryRun:{type:'boolean',default:false}},required:['path','oldText','newText'],additionalProperties:false}},
- {name:'command_run',description:'Run one executable directly with argv (shell=false). Returns exitCode/stdout/stderr/timing. Prefer fs_patch/fs_write for file mutation; use this for builds, tests and CLI tools.',inputSchema:{type:'object',properties:{command:{type:'string'},args:{type:'array',items:{type:'string'},maxItems:128,default:[]},cwd:{type:'string'},env:{type:'object',additionalProperties:{type:'string'}},timeoutMs:{type:'integer',minimum:100,maximum:60000,default:10000},maxOutputBytes:{type:'integer',minimum:1024,maximum:1048576,default:196608}},required:['command'],additionalProperties:false}},
+ {name:'command_run',description:'Run one executable directly with argv (shell=false). Returns exitCode/stdout/stderr/timing. Prefer fs_patch/fs_write for file mutation; use this for builds, tests and CLI tools.',inputSchema:{type:'object',properties:{command:{type:'string'},args:{type:'array',items:{type:'string'},maxItems:128,default:[]},cwd:{type:'string'},env:{type:'object',additionalProperties:{type:'string'}},timeoutMs:{type:'integer',minimum:100,maximum:60000,default:10000},captureTail:{type:'boolean',default:false,description:'Keep final bytes for long build logs.'},maxOutputBytes:{type:'integer',minimum:1024,maximum:1048576,default:196608}},required:['command'],additionalProperties:false}},
  {name:'git_status',description:'Return structured Git working-tree status for a repository directory. Defaults to the MCP cwd.',inputSchema:{type:'object',properties:{repo:{type:'string',default:'.'}},additionalProperties:false}},
  {name:'git_diff',description:'Show a Git diff without color or external diff drivers. Supports staged changes, one comparison ref and an optional path.',inputSchema:{type:'object',properties:{repo:{type:'string',default:'.'},staged:{type:'boolean',default:false},ref:{type:'string'},path:{type:'string'},maxLines:{type:'integer',minimum:1,maximum:5000,default:1600}},additionalProperties:false}},
  {name:'git_log',description:'Read recent Git history as structured commits. Defaults to 20 commits from HEAD; optionally scope to ref/path.',inputSchema:{type:'object',properties:{repo:{type:'string',default:'.'},ref:{type:'string'},path:{type:'string'},limit:{type:'integer',minimum:1,maximum:100,default:20}},additionalProperties:false}},
@@ -147,11 +152,47 @@ async function runProcess(command,args=[],opts={}){
  const timeoutMs=int(opts.timeoutMs,10000,100,60000)
  const maxOutput=int(opts.maxOutputBytes,MAX_OUTPUT,1024,MAX_COMMAND_OUTPUT)
  const env=opts.env||process.env
- return devRun(bin,argv,{cwd,env,timeoutMs,maxOutputBytes:maxOutput})
+ return devRun(bin,argv,{cwd,env,timeoutMs,maxOutputBytes:maxOutput,captureTail:opts.captureTail===true})
 }
 async function runStrict(bin,args,opts={}){const r=await runProcess(bin,args,opts);if(r.timedOut)throw new Error(bin+' timed out');if(r.exitCode!==0)throw new Error(bin+' failed ('+r.exitCode+'): '+(r.stderr||r.stdout||'unknown error').slice(0,MAX_OUTPUT));return(r.stdout+(r.stderr?'\n[stderr]\n'+r.stderr:'')).trim()}
 
-async function readTextFile(p){const f=await checkedPath(p);if(f.size>MAX_READ_FILE)throw new Error('text file exceeds 16 MiB');const data=await readFile(f.path);if(data.subarray(0,8192).includes(0))throw new Error('binary file: use binary/apk tools instead');return{...f,data,text:data.toString('utf8')}}
+async function readTextFile(p,signal){const f=await checkedPath(p);if(f.size>MAX_READ_FILE)throw new Error('text file exceeds 16 MiB');const data=await readFile(f.path,{signal});if(data.subarray(0,8192).includes(0))throw new Error('binary file: use binary/apk tools instead');return{...f,data,text:data.toString('utf8')}}
+// One pass, no array of all lines and no re-encoding of the accumulated
+// output on each line. Keep the legacy empty last line after a trailing LF.
+async function readLineRange(args,signal){
+ const file=await readTextFile(args.path,signal)
+ const source=file.text
+ const start=int(args.startLine,1,1,Number.MAX_SAFE_INTEGER)
+ const end=int(args.endLine,Number.MAX_SAFE_INTEGER,1,Number.MAX_SAFE_INTEGER)
+ const maxBytes=int(args.maxBytes,262144,1,MAX_TEXT)
+ let line=1,at=0,first=-1,last=0,used=0,count=0,full=false
+ for(;;){
+  const lf=source.indexOf('\n',at)
+  if(!full&&line>=start&&line<=end){
+   const stop=lf<0?source.length:lf>at&&source.charCodeAt(lf-1)===13?lf-1:lf
+   const charge=Buffer.byteLength(source.slice(at,stop))+(count?1:0)
+   if(used+charge>maxBytes)full=true
+   else{
+    if(first<0)first=at
+    last=stop
+    used+=charge
+    count++
+   }
+  }
+  if(lf<0)break
+  line++
+  at=lf+1
+  if((line&65535)===0){
+   await new Promise(resolve=>setImmediate(resolve))
+   signal?.throwIfAborted()
+  }
+ }
+ const requestedEnd=Number.isInteger(args.endLine)?end:line
+ if(requestedEnd<start)throw Error('endLine must be >= startLine')
+ const content=first<0?'':source.slice(first,last).replace(/\r\n/g,'\n')
+ return {path:file.path,size:file.size,startLine:start,endLine:start+Math.max(0,count-1),
+  totalLines:line,content,truncated:full||start+count-1<requestedEnd}
+}
 async function atomicWrite(target,content,{overwrite=false,createParents=false}={}){
  const requested=userPath(target)
  let parent=dirname(requested)
@@ -169,7 +210,49 @@ async function atomicWrite(target,content,{overwrite=false,createParents=false}=
  return{path,created:before===null,overwritten:before!==null,byteLength:Buffer.byteLength(content),sha256:sha256(content)}
 }
 function countOccurrences(haystack,needle){if(needle==='')throw new Error('oldText must not be empty');let count=0,pos=0;while(true){const i=haystack.indexOf(needle,pos);if(i<0)break;count++;pos=i+needle.length}return count}
-async function contextFor(path,lineNumber,n,cache){if(n<=0)return undefined;let lines=cache.get(path);if(lines===undefined){try{const s=await stat(path);if(!s.isFile()||s.size>4*1024*1024){cache.set(path,null);return undefined}lines=(await readFile(path,'utf8')).split(/\r?\n/);cache.set(path,lines)}catch{cache.set(path,null);return undefined}}if(lines===null)return undefined;const start=Math.max(0,lineNumber-1-n),end=Math.min(lines.length,lineNumber+n);return{startLine:start+1,lines:lines.slice(start,end)}}
+// rg groups hits by file. Cache just one buffer, and copy only the
+// requested lines so a short result cannot keep a large input buffer alive.
+async function contextFor(path,lineNumber,n,cache,signal){
+ if(n<=0)return
+ signal?.throwIfAborted()
+ if(cache.remaining<=0){cache.limited=true;return}
+ if(cache.path!==path){
+  cache.path=path
+  cache.data=null
+  cache.line=1
+  cache.at=0
+  try{
+   const info=await stat(path)
+   if(!info.isFile()||info.size>4*1024*1024)return
+   cache.data=await readFile(path,{signal})
+  }catch{signal?.throwIfAborted();return}
+ }
+ const data=cache.data
+ if(!data)return
+ const start=Math.max(1,lineNumber-n)
+ if(start<cache.line){cache.line=1;cache.at=0}
+ while(cache.line<start){
+  const lf=data.indexOf(10,cache.at)
+  if(lf<0)return
+  cache.at=lf+1
+  cache.line++
+ }
+ const lines=[]
+ let at=cache.at,used=0
+ for(let i=start;i<=lineNumber+n;i++){
+  const lf=data.indexOf(10,at)
+  const stop=lf<0?data.length:lf>at&&data[lf-1]===13?lf-1:lf
+  if(stop-at>16384||stop-at+used>cache.remaining){cache.limited=true;return}
+  const value=data.toString('utf8',at,stop)
+  used+=Buffer.byteLength(value)+1
+  if(used>cache.remaining){cache.limited=true;return}
+  lines.push(value)
+  if(lf<0)break
+  at=lf+1
+ }
+ cache.remaining-=used
+ return {startLine:start,lines}
+}
 
 function parseBadging(raw){const lines=raw.split(/\r?\n/);const out={permissions:[],features:[],nativeCode:[]};for(const line of lines){let m;if((m=line.match(/^package: name='([^']*)' versionCode='([^']*)' versionName='([^']*)'/))){out.packageName=m[1];out.versionCode=m[2];out.versionName=m[3]}else if((m=line.match(/^sdkVersion:'([^']*)'/)))out.minSdk=m[1];else if((m=line.match(/^targetSdkVersion:'([^']*)'/)))out.targetSdk=m[1];else if((m=line.match(/^application-label(?:-[^:]+)?:'([^']*)'/))&&!out.applicationLabel)out.applicationLabel=m[1];else if((m=line.match(/^launchable-activity: name='([^']*)'/)))out.launchableActivity=m[1];else if((m=line.match(/^uses-permission(?:-sdk-\d+)?: name='([^']*)'/)))out.permissions.push(m[1]);else if((m=line.match(/^uses-feature(?:-not-required)?: name='([^']*)'/)))out.features.push(m[1]);else if(line.startsWith('native-code:'))out.nativeCode=[...line.matchAll(/'([^']+)'/g)].map(x=>x[1])}out.permissions=[...new Set(out.permissions)];out.features=[...new Set(out.features)];out.nativeCode=[...new Set(out.nativeCode)];return out}
 function logcatEpoch(line){const m=line.match(/^\s*(\d+(?:\.\d+)?)\s+/);return m?Number(m[1]):null}
@@ -401,7 +484,7 @@ async function closeDebug(session){
  failDebugSession(session,new Error('debug session closed'))
 }
 
-async function call(name,a={}){
+async function call(name,a={},signal){
  if(isDevPlanTool(name))return devPlanCall(name,a)
  if(isProjectFileTool(name))return projectFileCall(name,a)
  if(isProjectBuildTool(name))return projectBuildCall(name,a)
@@ -652,25 +735,19 @@ async function call(name,a={}){
     const data=JSON.parse(await readFile(metadata,'utf8'));
     return {name:data.name,version:data.version,description:data.description||'',main:data.main||'',exports:data.exports||null,dependencies:data.dependencies||{},readOnly:true,enabled:'unknown'};
   }
-  case 'fs_read': {
-   const f=await readTextFile(a.path),maxBytes=int(a.maxBytes,262144,1,MAX_TEXT),start=int(a.startLine,1,1,Number.MAX_SAFE_INTEGER),all=f.text.split(/\r?\n/),end=a.endLine==null?all.length:int(a.endLine,all.length,1,Number.MAX_SAFE_INTEGER)
-   if(end<start)throw new Error('endLine must be >= startLine')
-   const selected=all.slice(start-1,end);let content='',returnedLines=0,truncated=false
-   for(const line of selected){const next=(returnedLines?'\n':'')+line;if(Buffer.byteLength(content)+Buffer.byteLength(next)>maxBytes){truncated=true;break}content+=next;returnedLines++}
-   return{path:f.path,size:f.size,startLine:start,endLine:start+Math.max(0,returnedLines-1),totalLines:all.length,content,truncated:truncated||start+returnedLines-1<end}
-  }
+  case 'fs_read': return readLineRange(a,signal)
   case 'fs_list': {
    const d=await checkedDir(a.path||'.'),show=bool(a.showHidden,false),limit=int(a.maxEntries,500,1,2000),raw=await readdir(d.path,{withFileTypes:true});const filtered=raw.filter(e=>show||!e.name.startsWith('.')).sort((x,y)=>Number(y.isDirectory())-Number(x.isDirectory())||x.name.localeCompare(y.name));const slice=filtered.slice(0,limit);return{path:d.path,entries:slice.map(e=>({name:e.name,path:resolve(d.path,e.name),type:e.isDirectory()?'directory':e.isFile()?'file':e.isSymbolicLink()?'symlink':'other'})),truncated:filtered.length>slice.length,totalEntries:filtered.length}
   }
   case 'fs_search': {
-   const query=text(a.query,'query'),d=await checkedDir(a.path||'.'),limit=int(a.maxResults,80,1,200),context=int(a.contextLines,2,0,5),args=['--json','--line-number','--column','--color','never','--max-columns','1000','--max-filesize','16M'];if(!bool(a.regex,false))args.push('--fixed-strings');if(!bool(a.caseSensitive,true))args.push('--ignore-case');if(bool(a.showHidden,false))args.push('--hidden');if(a.glob!=null)args.push('--glob',text(a.glob,'glob',4096));args.push('--',query,d.path);const r=await runProcess('rg',args,{timeoutMs:15000,maxOutputBytes:MAX_SEARCH_OUTPUT});if(r.timedOut)throw new Error('rg timed out');if(r.exitCode!==0&&r.exitCode!==1)throw new Error('rg failed ('+r.exitCode+'): '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));const matches=[],cache=new Map();for(const line of r.stdout.split(/\r?\n/)){if(!line)continue;let event;try{event=JSON.parse(line)}catch{continue}if(event.type!=='match')continue;const data=event.data,path=data.path?.text;if(!path)continue;const sub=data.submatches?.[0];const item={path,line:data.line_number,column:(sub?.start??0)+1,text:(data.lines?.text||'').replace(/\r?\n$/,'')};const c=await contextFor(path,item.line,context,cache);if(c)item.context=c;matches.push(item);if(matches.length>=limit)break}return{query,path:d.path,matches,truncated:r.truncated||matches.length>=limit,stderr:r.stderr.trim()||undefined}
+   const query=text(a.query,'query'),d=await checkedDir(a.path||'.'),limit=int(a.maxResults,80,1,200),context=int(a.contextLines,2,0,5),args=['--json','--line-number','--column','--color','never','--max-columns','1000','--max-filesize','16M'];if(!bool(a.regex,false))args.push('--fixed-strings');if(!bool(a.caseSensitive,true))args.push('--ignore-case');if(bool(a.showHidden,false))args.push('--hidden');if(a.glob!=null)args.push('--glob',text(a.glob,'glob',4096));args.push('--',query,d.path);const r=await runProcess('rg',args,{timeoutMs:15000,maxOutputBytes:MAX_SEARCH_OUTPUT});if(r.timedOut)throw new Error('rg timed out');if(r.exitCode!==0&&r.exitCode!==1)throw new Error('rg failed ('+r.exitCode+'): '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));const matches=[],cache={remaining:MAX_OUTPUT,limited:false};for(const line of r.stdout.split(/\r?\n/)){if(!line)continue;let event;try{event=JSON.parse(line)}catch{continue}if(event.type!=='match')continue;const data=event.data,path=data.path?.text;if(!path)continue;const sub=data.submatches?.[0];const item={path,line:data.line_number,column:(sub?.start??0)+1,text:(data.lines?.text||'').replace(/\r?\n$/,'')};const c=await contextFor(path,item.line,context,cache,signal);if(c)item.context=c;matches.push(item);if(matches.length>=limit)break}return{query,path:d.path,matches,...(cache.limited?{contextTruncated:true}:{}),truncated:r.truncated||matches.length>=limit||cache.limited,stderr:r.stderr.trim()||undefined}
   }
   case 'fs_write': {const content=text(a.content,'content');return await atomicWrite(a.path,content,{overwrite:bool(a.overwrite,false),createParents:bool(a.createParents,false)})}
   case 'fs_patch': {
    const f=await readTextFile(a.path),oldText=text(a.oldText,'oldText'),newText=text(a.newText,'newText'),expected=int(a.expectedOccurrences,1,1,100),found=countOccurrences(f.text,oldText);if(found!==expected)throw new Error('expected '+expected+' occurrence(s), found '+found);const next=f.text.split(oldText).join(newText);if(Buffer.byteLength(next)>MAX_READ_FILE)throw new Error('patched file exceeds 16 MiB');const result={path:f.path,occurrences:found,beforeSha256:sha256(f.text),afterSha256:sha256(next),beforeBytes:Buffer.byteLength(f.text),afterBytes:Buffer.byteLength(next)};if(bool(a.dryRun,false))return{...result,dryRun:true};await atomicWrite(f.path,next,{overwrite:true});return{...result,dryRun:false}
   }
   case 'command_run': {
-   const cwd=a.cwd? (await checkedDir(a.cwd)).path : process.cwd();const args=Array.isArray(a.args)?a.args:[];return await runProcess(a.command,args,{cwd,env:sanitizeEnv(a.env),timeoutMs:int(a.timeoutMs,10000,100,60000),maxOutputBytes:int(a.maxOutputBytes,MAX_OUTPUT,1024,MAX_COMMAND_OUTPUT)})
+   const cwd=a.cwd? (await checkedDir(a.cwd)).path : process.cwd();const args=Array.isArray(a.args)?a.args:[];return await runProcess(a.command,args,{cwd,env:sanitizeEnv(a.env),captureTail:a.captureTail===true,timeoutMs:int(a.timeoutMs,10000,100,60000),maxOutputBytes:int(a.maxOutputBytes,MAX_OUTPUT,1024,MAX_COMMAND_OUTPUT)})
   }
   case 'git_status': {
    const repo=(await checkedDir(a.repo||'.')).path,r=await runProcess('git',['-C',repo,'status','--porcelain=v1','-b','--untracked-files=normal'],{timeoutMs:10000,maxOutputBytes:MAX_OUTPUT});if(r.exitCode!==0)throw new Error('git status failed: '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));const lines=r.stdout.split(/\r?\n/).filter(Boolean),branch=lines[0]?.startsWith('## ')?lines.shift().slice(3):null;return{repo,branch,entries:lines.map(line=>({status:line.slice(0,2),path:line.slice(3)})),clean:lines.length===0}
@@ -682,7 +759,7 @@ async function call(name,a={}){
    const repo=(await checkedDir(a.repo||'.')).path,limit=int(a.limit,20,1,100),args=['-C',repo,'log','-n',String(limit),'--date=iso-strict','--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s'];if(a.ref!=null)args.push(text(a.ref,'ref',4096));if(a.path!=null)args.push('--',text(a.path,'path',16384));const r=await runProcess('git',args,{timeoutMs:10000,maxOutputBytes:MAX_OUTPUT});if(r.exitCode!==0)throw new Error('git log failed: '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));return{repo,commits:r.stdout.split(/\r?\n/).filter(Boolean).map(line=>{const [sha,shortSha,author,date,subject]=line.split('\x1f');return{sha,shortSha,author,date,subject}})}
   }
   case 'http_request': {
-   const method=(a.method||'GET').toUpperCase(),u=new URL(text(a.url,'url',16384));if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error('only http/https URLs are supported');const headers={};if(a.headers!=null){if(typeof a.headers!=='object'||Array.isArray(a.headers))throw new Error('headers must be an object');for(const [k,v] of Object.entries(a.headers))headers[text(k,'header name',1024)]=text(v,'header '+k,65536)}if(!Object.keys(headers).some(k=>k.toLowerCase()==='user-agent'))headers['User-Agent']='DSH-Mobile-Tools/3.0';const timeoutMs=int(a.timeoutMs,15000,100,60000),maxBytes=int(a.maxResponseBytes,1048576,1,MAX_HTTP_CAPTURE),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);let response;const chunks=[];let captured=0,truncated=false;try{response=await fetch(u,{method,headers,body:a.body!=null&&method!=='GET'&&method!=='HEAD'?text(a.body,'body',MAX_TEXT):undefined,redirect:bool(a.followRedirects,true)?'follow':'manual',signal:controller.signal});if(response.body&&method!=='HEAD'){const reader=response.body.getReader();while(true){const {done,value}=await reader.read();if(done)break;const b=Buffer.from(value),room=maxBytes-captured;if(room>0){chunks.push(b.subarray(0,room));captured+=Math.min(room,b.length)}if(b.length>room){truncated=true;await reader.cancel().catch(()=>{});break}}}}finally{clearTimeout(timer)}const body=Buffer.concat(chunks),contentType=response.headers.get('content-type')||'',isText=/^(text\/|application\/(?:json|xml|javascript|x-www-form-urlencoded)|[^;]+\+(?:json|xml))/i.test(contentType);return{url:response.url,status:response.status,statusText:response.statusText,redirected:response.redirected,headers:Object.fromEntries(response.headers.entries()),capturedBytes:body.length,truncated,contentType,bodyText:isText?body.toString('utf8'):undefined,bodyBase64:isText?undefined:body.toString('base64')}
+   const method=(a.method||'GET').toUpperCase(),u=new URL(text(a.url,'url',16384));if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error('only http/https URLs are supported');const headers={};if(a.headers!=null){if(typeof a.headers!=='object'||Array.isArray(a.headers))throw new Error('headers must be an object');for(const [k,v] of Object.entries(a.headers))headers[text(k,'header name',1024)]=text(v,'header '+k,65536)}if(!Object.keys(headers).some(k=>k.toLowerCase()==='user-agent'))headers['User-Agent']='DSH-Mobile-Tools/3.0';const timeoutMs=int(a.timeoutMs,15000,100,60000),maxBytes=int(a.maxResponseBytes,1048576,1,MAX_HTTP_CAPTURE),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);let response;const chunks=[];let captured=0,truncated=false;try{response=await fetch(u,{method,headers,body:a.body!=null&&method!=='GET'&&method!=='HEAD'?text(a.body,'body',MAX_TEXT):undefined,redirect:bool(a.followRedirects,true)?'follow':'manual',signal:signal?AbortSignal.any([controller.signal,signal]):controller.signal});if(response.body&&method!=='HEAD'){const reader=response.body.getReader();while(true){const {done,value}=await reader.read();if(done)break;const b=Buffer.from(value),room=maxBytes-captured;if(room>0){chunks.push(b.subarray(0,room));captured+=Math.min(room,b.length)}if(b.length>room){truncated=true;await reader.cancel().catch(()=>{});break}}}}finally{clearTimeout(timer)}const body=Buffer.concat(chunks),contentType=response.headers.get('content-type')||'',isText=/^(text\/|application\/(?:json|xml|javascript|x-www-form-urlencoded)|[^;]+\+(?:json|xml))/i.test(contentType);return{url:response.url,status:response.status,statusText:response.statusText,redirected:response.redirected,headers:Object.fromEntries(response.headers.entries()),capturedBytes:body.length,truncated,contentType,bodyText:isText?body.toString('utf8'):undefined,bodyBase64:isText?undefined:body.toString('base64')}
   }
   case 'android_logcat': {
    const level=a.level||'V',limit=int(a.maxLines,400,1,2000),scan=Math.min(8000,Math.max(limit*4,limit)),args=['-d','-v','epoch','-t',String(scan)];let pid=null;if(a.package!=null){const pkg=text(a.package,'package',512),p=await runProcess('/system/bin/pidof',[pkg],{timeoutMs:3000,maxOutputBytes:8192});pid=p.stdout.trim().split(/\s+/).filter(Boolean)[0]||null;if(!pid)return{package:pkg,pid:null,lines:[],message:'package is not running'};args.push('--pid='+pid)}if(a.tag!=null)args.push(text(a.tag,'tag',512)+':'+level,'*:S');else args.push('*:'+level);const r=await runProcess('/system/bin/logcat',args,{timeoutMs:8000,maxOutputBytes:MAX_COMMAND_OUTPUT});if(r.exitCode!==0)throw new Error('logcat failed: '+(r.stderr||r.stdout).slice(0,MAX_OUTPUT));let lines=r.stdout.split(/\r?\n/).filter(Boolean);if(a.sinceSeconds!=null){const cutoff=Date.now()/1000-int(a.sinceSeconds,1,1,86400);lines=lines.filter(line=>{const epoch=logcatEpoch(line);return epoch===null||epoch>=cutoff})}if(lines.length>limit)lines=lines.slice(lines.length-limit);return{package:a.package||null,pid,tag:a.tag||null,level,lines,truncated:r.truncated||lines.length>=limit}
@@ -889,14 +966,24 @@ async function call(name,a={}){
  }
 }
 
-async function dispatchToolCall(params){
+const foregroundNames=new Set(['fs_read','fs_search','command_run','git_log','git_status','git_diff'])
+async function invoke(name,args,signal){
+ const mutating=name==='command_run'||name==='fs_write'||name==='fs_patch'||name.startsWith('code_')
+ if(mutating)invalidateWorkspaceReads()
+ try{return await call(name,args,signal)}
+ finally{if(mutating)invalidateWorkspaceReads()}
+}
+async function dispatchToolCall(params,signal){
  const name=params?.name
  if(typeof name!=='string'||!name.trim())return{content:[{type:'text',text:'Invalid MCP tool name'}],isError:true,structuredContent:{error:'Invalid MCP tool name'}}
  const args=params?.arguments===undefined?{}:params.arguments
  if(!args||typeof args!=='object'||Array.isArray(args))return{content:[{type:'text',text:'MCP tool arguments must be a JSON object'}],isError:true,structuredContent:{error:'MCP tool arguments must be a JSON object'}}
  try{
-  const value=await call(name,args)
-  const serialized=JSON.stringify(value,null,2)
+  signal?.throwIfAborted()
+  const value=foregroundNames.has(name)
+   ?await runForeground(signal,58500,active=>invoke(name,args,active))
+   :await invoke(name,args,signal)
+  const serialized=JSON.stringify(value)
   return{content:[{type:'text',text:serialized===undefined?'null':serialized}],structuredContent:value===undefined?null:value}
  }catch(error){
   const message=error instanceof Error?error.message:String(error)
@@ -951,7 +1038,7 @@ async function selfTest(){
  }finally{await rm(root,{recursive:true,force:true})}
  process.stdout.write('[DSH] Mobile MCP toolbox self-test: OK ('+tools.length+' tools)\n')
 }
-async function main(){if(process.argv.includes('--self-test'))return selfTest();const{Server,StdioServerTransport,ListToolsRequestSchema,CallToolRequestSchema}=await sdk();const server=new Server({name:'dsh-mobile-toolbox',version:'3.2.0'},{capabilities:{tools:{}}});server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));server.setRequestHandler(CallToolRequestSchema,async req=>dispatchToolCall(req.params));await server.connect(new StdioServerTransport())}
+async function main(){if(process.argv.includes('--self-test'))return selfTest();const{Server,StdioServerTransport,ListToolsRequestSchema,CallToolRequestSchema}=await sdk();const server=new Server({name:'dsh-mobile-toolbox',version:'3.2.0'},{capabilities:{tools:{}}});server.setRequestHandler(ListToolsRequestSchema,async()=>({tools}));server.setRequestHandler(CallToolRequestSchema,async (req,extra)=>dispatchToolCall(req.params,extra?.signal));await server.connect(new StdioServerTransport())}
 export {call as mobileToolCall, dispatchToolCall as mobileDispatchToolCall}
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))
   main().catch(e=>{process.stderr.write('[dsh-mobile-toolbox] '+(e?.stack||e?.message||String(e))+'\n');process.exitCode=1})

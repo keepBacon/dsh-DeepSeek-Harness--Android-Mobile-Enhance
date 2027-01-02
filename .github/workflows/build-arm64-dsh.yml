@@ -1,10 +1,14 @@
 name: Build DSH on GitHub (Android ARM64, no Termux)
 on:
   push:
-    branches: [main] # Upgrade branch builds require workflow_dispatch
+    # Build the reviewed upgrade candidate as a private Actions artifact.
+    # The publish job below remains main/manual-opt-in only.
+    branches: [main, 'feature/upgrade-dsh-v0.3.0-rc.4-android']
     paths:
       - '.github/workflows/build-arm64-dsh.yml'
       - 'scripts/ci-assemble-github-runtime.py'
+      - 'scripts/*plugin-versions*.mjs'
+      - 'scripts/plugin-discovery.mjs'
       - 'scripts/ci_termux_abi.py'
       - 'scripts/test-ci-termux-abi.py'
       - 'scripts/test-android-git-gh-runtime.py'
@@ -30,10 +34,16 @@ on:
       - 'scripts/dsh-bounded-spawn.mjs'
       - 'scripts/dsh-dev-process.mjs'
       - 'scripts/dsh-dev-tasks.mjs'
+      - 'scripts/test-dsh-stability.mjs'
       - 'scripts/test-dsh-dev-process.mjs'
       - 'scripts/test-dsh-dev-tasks.mjs'
       - 'scripts/dsh-android-exec.sh'
+      - 'scripts/dsh-android-plugin-git-spawn.cjs'
+      - 'scripts/dsh-android-lifecycle-bin.cjs'
+      - 'scripts/test-android-package-lifecycle.mjs'
+      - 'scripts/test-android-plugin-git-spawn.mjs'
       - 'scripts/dsh-android-bash-env.sh'
+      - 'scripts/dsh-android-package-lifecycle.sh'
       - 'scripts/dsh-android-python-subprocess.py'
       - 'scripts/test_android_python_subprocess.py'
       - 'scripts/test_android_python_packaging.py'
@@ -43,6 +53,7 @@ on:
       - 'scripts/dsh-android-sandbox-runner.sh'
       - 'scripts/embed-termux-tools.sh'
       - 'scripts/android-runtime-patch.mjs'
+      - 'scripts/android-local-exclusive-link.mjs'
       - 'scripts/android-subagent-model-routing-patch.mjs'
       - 'scripts/android-subagent-fork-model-patch.mjs'
       - 'scripts/android-subagent-ui-presets-patch.mjs'
@@ -75,7 +86,7 @@ on:
       publish_release:
         description: Publish a GitHub Release after building
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: write
 jobs:
@@ -109,6 +120,14 @@ jobs:
         run: |
           python3 scripts/validate-ci-mobile-esm-closure.py
           python3 scripts/test-ci-termux-abi.py
+          node scripts/test-android-plugin-git-spawn.mjs
+          node scripts/test-android-package-lifecycle.mjs
+          node scripts/test-dsh-stability.mjs
+          node scripts/test-dsh-bounded-spawn.mjs
+          node scripts/test-dsh-dev-process.mjs
+          node scripts/test-dsh-workspace-files.mjs
+          node scripts/test-android-mcp-startup-deadline.mjs
+          node scripts/test-android-sensenova-curl-transport.mjs
           python3 scripts/test-upgrade-android-addons.py
           python3 scripts/test-android-compiler-qemu-runtime.py
       - name: Build Android ARM64 runtime on GitHub runner (no Termux)
@@ -121,7 +140,7 @@ jobs:
           sudo apt-get install -y -qq python3 dpkg-dev xz-utils
           node --version
           npm --version
-          node -e 'if (Number(process.versions.node.split(".")[0]) < 24) process.exit(2)'
+          node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); if (!((a===24&&(b>22||b===22&&c>=3))||a>26||a===26&&(b>13||b===13&&c>=1))) process.exit(2)'
           mkdir -p "$RUNNER_TEMP/dsh-seed" app/src/main/assets
           gh release download "1" -R "$GITHUB_REPOSITORY" -p "Dsh.Mobile.Pro.V0.1.apk" -D "$RUNNER_TEMP/dsh-seed"
           unzip -p "$RUNNER_TEMP/dsh-seed/Dsh.Mobile.Pro.V0.1.apk" assets/snapshot.tar.xz > "$RUNNER_TEMP/dsh-seed/seed.tar.xz"
@@ -134,7 +153,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.2.2-rc.5 --expected-commit 9c2670d3bce5275e0d1610272958121af87787bb
+          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.3.0-rc.4 --expected-commit 22a53e17f6b4c38096bfa655da76c46f2f9887b3
       - uses: actions/upload-artifact@v4
         with:
           name: dsh-android-arm64-runtime-${{ github.run_number }}
@@ -164,7 +183,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.2.2-rc.5 --expected-commit 9c2670d3bce5275e0d1610272958121af87787bb
+          python3 scripts/ci-validate-runtime.py --snapshot app/src/main/assets/snapshot.tar.xz --lock runtime-release-family.json --output runtime-audit.json --expected-version 0.3.0-rc.4 --expected-commit 22a53e17f6b4c38096bfa655da76c46f2f9887b3
           python3 - <<'PY'
           import json, pathlib
           d=json.loads(pathlib.Path('runtime-audit.json').read_text())
@@ -183,7 +202,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:assembleDebug -PdshUpgradeVersionCode=45
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=62
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -204,9 +223,9 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 45 \
+            --version-code 62 \
             --family-lock runtime-release-family.json \
-            --expected-dsh-version 0.2.2-rc.5
+            --expected-dsh-version 0.3.0-rc.4
       - name: Create and verify direct APK / distribution ZIP
         shell: bash
         run: |
@@ -278,7 +297,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="dsh-android-0.2.2-rc.5-build-${{ github.run_number }}"
+          tag="dsh-android-0.3.0-rc.4-build-${{ github.run_number }}"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --latest=false --title "DSH Android signed upgrade #${{ github.run_number }}" --notes "Verified direct-install ARM64 APK and SHA256; ZIP remains available as a GitHub Actions artifact. Back up user data before installing."
           fi

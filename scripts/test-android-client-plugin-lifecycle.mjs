@@ -25,6 +25,10 @@ const publishedEntry = (name, subpath) => {
   assert.equal(typeof file, 'string', name + ' missing published ' + subpath)
   return resolve(installed(name), file)
 }
+const release = process.argv[3] ?? '0.2.2-rc.5'
+assert.equal(manifest('@deepseek-ai/dsh-client-modules').version, release)
+assert.equal(manifest('@deepseek-ai/dsh-client-ui-renderer').version, release)
+assert.ok(['0.2.2-rc.5', '0.3.0-rc.4'].includes(release), 'unreviewed client loader contract')
 const { Context } = await import(pathToFileURL(publishedEntry('@deepseek-ai/cordis', '.')).href)
 const platformRoot = process.env.DSH_TEST_BROWSER_PLATFORM_ROOT
 assert.ok(platformRoot, 'test requires a separately installed real React browser platform')
@@ -39,15 +43,17 @@ const facade = {
   load(registration) { this.pendingQueue.push(registration) },
 }
 globalThis.window = { __ModuleLoader__: facade }
-async function bundle(name) {
-  await import(pathToFileURL(publishedEntry(name, './client')).href)
+async function bundle(name, entry = publishedEntry(name, './client')) {
+  await import(pathToFileURL(entry).href)
   const found = facade.pendingQueue.find(item => item.id === name)
   assert.ok(found, name + ' did not call the official __ModuleLoader__.load protocol')
   return found
 }
-function materialize(name, registration) {
-  const requireNode = createRequire(join(installed(name), 'package.json'))
+const browserExports = new Map()
+function materialize(name, registration, packageDirectory = installed(name)) {
+  const requireNode = createRequire(join(packageDirectory, 'package.json'))
   const requireBundle = (specifier) => {
+    if (browserExports.has(specifier)) return browserExports.get(specifier)
     try { return requireNode(specifier) }
     catch (error) {
       // The official Web kernel supplies browser-only module seeds. These
@@ -61,6 +67,18 @@ function materialize(name, registration) {
   requireBundle.async = async (specifier) => import(specifier)
   requireBundle.asset = (value) => value
   return registration.factory(requireBundle)
+}
+if (release === '0.3.0-rc.4') {
+  // The /client export is a classic registration bundle, not a Node module.
+  // Materialize the real platform singleton before the renderer imports it.
+  const slotsName = '@deepseek-ai/dsh-client-ui-slots'
+  const pkgRoot = join(resolve(platformRoot), 'node_modules', slotsName)
+  const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.version, release)
+  const slotRegistration = await bundle(slotsName, requirePlatform.resolve(slotsName + '/client'))
+  const slotExports = materialize(slotsName, slotRegistration, pkgRoot)
+  assert.equal(typeof slotExports.SlotCore, 'function')
+  browserExports.set(slotsName + '/client', slotExports)
 }
 const moduleRegistration = await bundle('@deepseek-ai/dsh-client-modules')
 const rendererRegistration = await bundle('@deepseek-ai/dsh-client-ui-renderer')
@@ -76,7 +94,7 @@ const BUNDLE = '@parity-fixture/configurable'
 const makeUrl = (id, rev) => '/??' + id + '/client.js&rev=' + rev
 const wire = {
   rev: 'fixture-1',
-  release: { version: '0.2.2-rc.5' },
+  release: { version: release },
   entries: [
     { id: SHELL, rev: 'shell', url: makeUrl(SHELL, 'shell'), immediately: true },
     { id: ID, rev: 'v1', url: makeUrl(ID, 'v1') },
@@ -90,7 +108,9 @@ let builds = 0
 const registrations = []
 const modules = createClientModuleSystem(
   facade, { id: SHELL, exports: { createClientModuleSystem } }, {
-    boot: wire, staticModules: {},
+    // 0.3 accepts delivered static registration manifests, not a record of
+    // already materialized exports. This fixture supplies no extra registrants.
+    boot: wire, staticModules: release === '0.3.0-rc.4' ? [] : {},
     async loadBundle(url) {
       assert.match(url, /@parity-fixture\/client-ui\/client\.js/)
       builds++
@@ -171,4 +191,5 @@ assert.equal(slots('plugins.bundle.config').length, 0)
 assert.ok(registrations.includes('disposed-v2'))
 root.registry.delete(owner)
 while (owner.inertia) await owner.inertia
+if (typeof modules.dispose === 'function') await modules.dispose()
 console.log('[DSH] Published ClientModuleSystem + Cordis + SlotRegistry third-party lifecycle: OK')

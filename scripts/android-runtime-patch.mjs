@@ -276,10 +276,11 @@ function checkPatchedJavaScript(file) {
   if (result.status !== 0) throw new Error(`patched JavaScript failed syntax check: ${file}\n${result.stderr || result.stdout}`)
 }
 
-// Modern Android sessions without a saved model policy can use any registered,
-// resolvable LLM route. Discovery and delegation must agree, including forks.
-// Explicit Session policies and the provider preflight remain authoritative.
-if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
+// Legacy 0.2.2 compatibility only. The 0.3 release family owns live model
+// selection settings at the Host; the old Session policy transformation is
+// incompatible with that contract. Preserve the upstream authorization and
+// preset defaults rather than porting the old policy override.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5') && !versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
   eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/index.js', patchSubagentModelRouting, { mandatory: true })
   eachPackage('@deepseek-ai/dsh-subagent', 'lib/index.js', patchSubagentForkModel, { mandatory: true })
   eachPackage('@deepseek-ai/dsh-base', 'cordis.patch.yml', patchSubagentBaseDelegation, { mandatory: true })
@@ -287,9 +288,28 @@ if (versionAtLeast(targetVersion, '0.2.2-rc.5')) {
     eachPackage('@deepseek-ai/dsh-web-app', `presets/${preset}.patch.yml`, patchSubagentForkPreset, { mandatory: true })
   }
   eachPackage('@deepseek-ai/dsh-client-ui-settings-subagent', 'lib/client.js', patchSubagentModelSettings, { mandatory: true })
-  // Product Codex is separate from a generic LLM subagent. Fix its JavaScript
-  // launcher when installed; native app-server availability/auth still apply.
+}
+// Optional legacy Codex launcher is independently verified on the pinned 0.2.2
+// package; the 0.3 family must not inherit an unreviewed launcher rewrite.
+if (versionAtLeast(targetVersion, '0.2.2-rc.5') && !versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
   eachPackage('@deepseek-ai/dsh-subagent-codex', 'lib/index.js', patchCodexSubagentLaunch, { requiredIfPresent: true })
+}
+if (versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
+  eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/index.js', file => {
+    const source = read(file)
+    if (!source.includes('subagentModelSelection') || !source.includes('allowedRoutes') ||
+        !source.includes('MODEL_ROUTE_NOT_ALLOWED')) {
+      throw new Error('upstream Host model selection authorization seam changed: ' + file)
+    }
+    return 'upstream-safe'
+  }, { mandatory: true })
+  eachPackage('@deepseek-ai/dsh-tool-subagent', 'lib/model-selection-settings.js', file => {
+    const source = read(file)
+    if (!source.includes('allowedRoutes') || !source.includes('INVALID_MODEL_SELECTION_SETTINGS')) {
+      throw new Error('upstream live model selection settings seam changed: ' + file)
+    }
+    return 'upstream-safe'
+  }, { mandatory: true })
 }
 
 function patchCodeRuntimeWorker(indexFile) {
@@ -788,13 +808,16 @@ eachPackage('@deepseek-ai/dsh-bash-local', 'lib/index.js', (file) => {
   const envMarker = 'DSH Android compat: model Bash environment without preload'
   let changed = false
   if (!source.includes(marker)) {
-    const call = /this\.(executeArgv|runArgv)\(\s*spec\s*,\s*\[\s*["']bash["']\s*,\s*["']-c["']\s*,\s*spec\.command\s*\]\s*\)/g
+    // 0.3 declares Bash through this.program.executable; keep the exact
+    // upstream executable expression on desktop and the existing Android
+    // embedded Bash path only on Android.
+    const call = /this\.(executeArgv|runArgv)\(\s*spec\s*,\s*\[\s*(["']bash["']|this\.program\.executable)\s*,\s*["']-c["']\s*,\s*spec\.command\s*\]\s*\)/g
     const matches = [...source.matchAll(call)]
     if (matches.length !== 1) throw new Error('bash-local linker seam changed (' + matches.length + '): ' + file)
-    const replacement = (_match, method) => `this.${method}(spec, process.env.DSH_ANDROID_STANDALONE === "1"
+    const replacement = (_match, method, executable) => `this.${method}(spec, process.env.DSH_ANDROID_STANDALONE === "1"
       ? ["/system/bin/sh", (process.env.TERMUX__PREFIX || process.env.PREFIX) + "/libexec/dsh-mobile/android-exec.sh",
          (process.env.TERMUX__PREFIX || process.env.PREFIX) + "/bin/bash", "-c", spec.command]
-      : ["bash", "-c", spec.command]) /* ${marker} */`
+      : [${executable}, "-c", spec.command]) /* ${marker} */`
     source = source.replace(call, replacement)
     changed = true
   }
@@ -1222,6 +1245,24 @@ eachPackage('@deepseek-ai/dsh-fs-local', 'lib/index.js', (file) => {
   let txt = read(file)
   const marker = 'DSH Android compat: /storage hard-link fallback'
   if (txt.includes(marker)) return 'already'
+  // In 0.3 the guarded publication lives in dsh-util-file-operations.
+  // Use its documented local-only linkFile hook; do not patch the shared
+  // remote/sandbox implementation, and never reinterpret a sandbox denial.
+  if (versionAtLeast(targetVersion, '0.3.0-alpha.0')) {
+    const anchor = /replaceFile:\s*replaceFileWin32\s*,\s*\.\.\.hooks\b/g
+    const matches = [...txt.matchAll(anchor)]
+    if (matches.length !== 1 || !txt.includes('fileOperation')) {
+      throw new Error('fs-local shared publication hook changed: ' + file)
+    }
+    const helper = fs.readFileSync(new URL('./android-local-exclusive-link.mjs', import.meta.url), 'utf8')
+      .replace(/^export async function /gm, 'async function ')
+    txt = helper + '\n' + txt.replace(anchor,
+      'replaceFile: replaceFileWin32, ...(process.platform === "android" ? { linkFile: androidLocalExclusiveLink } : {}), ...hooks')
+    txt += '\n// ' + marker + ' (localFileOperation linkFile hook)\n'
+    write(file, txt)
+    checkPatchedJavaScript(file)
+    return 'patched'
+  }
   // The 0.2.2 npm bundle uses displayPath (not createIfAbsent.displayPath)
   // when reporting writeFileAtomic failures; accept either known shape.
   const re = /([ \t]+)await throwGuardedCreateFailure\(error, absolutePath, (createIfAbsent\.displayPath|displayPath), inspectPublicationTarget\);/

@@ -4,6 +4,8 @@ on:
     paths:
       - 'scripts/ci_termux_abi.py'
       - 'scripts/ci-assemble-github-runtime.py'
+      - 'scripts/android-runtime-patch.mjs'
+      - 'scripts/ci-upgrade-dsh-runtime.py'
       - 'scripts/dsh-inspector-tools.mjs'
       - 'scripts/test-ci-termux-abi.py'
       - '.github/workflows/validate-android-apt-abi.yml'
@@ -16,6 +18,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Offline ABI replacement unit tests
         run: python3 scripts/test-ci-termux-abi.py
       - name: Obtain signed legacy Android ARM64 Runtime seed
@@ -25,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3 dpkg-dev binutils nodejs npm xz-utils unzip
+          sudo apt-get install -y -qq python3 dpkg-dev binutils xz-utils unzip
           mkdir -p "$RUNNER_TEMP/dsh-apt-seed" app/src/main/assets
           gh release download "1" -R "$GITHUB_REPOSITORY" -p "Dsh.Mobile.Pro.V0.1.apk" -D "$RUNNER_TEMP/dsh-apt-seed"
           unzip -p "$RUNNER_TEMP/dsh-apt-seed/Dsh.Mobile.Pro.V0.1.apk" assets/snapshot.tar.xz > "$RUNNER_TEMP/dsh-apt-seed/seed.tar.xz"

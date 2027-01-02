@@ -175,9 +175,13 @@ forbid "$BG" 'snapshot-x86_64.tar.xz'
 must "$BG" 'snapshot-arm64.tar.xz'
 
 # V0.1.2 identity and settings repository entry.
-# Keep default app version for Termux, while GitHub signed-upgrade builds
-# may supply an explicit higher code without changing the package identity.
-must "$BG" '?: 37'
+# Keep package identity stable, but require a nondecreasing default versionCode.
+# The signed CI build and its verification must agree with that default.
+version_code="$(sed -nE 's/^[[:space:]]*versionCode = .* \?: ([0-9]+)$/\1/p' "$BG")"
+[[ "$version_code" =~ ^[0-9]+$ ]] || fail 'missing or ambiguous default versionCode'
+(( version_code >= 62 )) || fail 'default versionCode must not downgrade the published APK'
+must "$ROOT/.github/workflows/build-arm64-dsh.yml" "-PdshUpgradeVersionCode=$version_code"
+must "$ROOT/.github/workflows/build-arm64-dsh.yml" "--version-code $version_code"
 must "$BG" 'dshUpgradeVersionCode'
 must "$BG" 'versionName = "0.1.2"'
 must "$MA" 'DSH-Android/0.1.2'

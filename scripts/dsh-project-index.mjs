@@ -27,7 +27,7 @@ const limit={limit:{type:'integer',minimum:1,maximum:500,default:100}}
 export const workspaceTools=[
  {name:'workspace_index',description:'Build/update a bounded incremental persistent project symbol/import index. Never follows symlinks or writes to the project.',inputSchema:obj({...root,maxFiles:{type:'integer',minimum:1,maximum:5000},force:{type:'boolean',default:false}})},
  {name:'workspace_status',description:'Show last indexed project snapshot freshness, file counts and analysis confidence.',inputSchema:obj(root)},
- {name:'workspace_symbols',description:'Search indexed declarations in all supported languages. JS/TS parsed with TypeScript AST, others with conservative heuristics.',inputSchema:obj({...root,query:str,language:str,...limit})},
+ {name:'workspace_symbols',description:'Search indexed declarations in all supported languages. JS/TS parsed with TypeScript AST, others with conservative heuristics.',inputSchema:obj({...root,query:str,language:str,offset:{type:'integer',minimum:0,maximum:MAX_PROJECT_SYMBOLS,default:0},...limit})},
  {name:'workspace_references',description:'Find word-occurrence candidates for a symbol; optional JS/TS source position yields TypeScript semantic references for bounded projects.',inputSchema:obj({...root,name:str,file:str,line:{type:'integer',minimum:1},column:{type:'integer',minimum:1},semantic:{type:'boolean',default:true},...limit},['name'])},
  {name:'workspace_definition',description:'List possible declarations for a name. A JS/TS position can use the existing TypeScript language service for precise symbol references.',inputSchema:obj({...root,name:str,file:str,line:{type:'integer',minimum:1},column:{type:'integer',minimum:1},...limit},['name'])},
  {name:'workspace_dependencies',description:'Inspect indexed local import graph and unresolved imports; dynamic imports remain incomplete.',inputSchema:obj({...root,file:str,...limit})},
@@ -175,14 +175,20 @@ async function indexUnlocked(base,opts={}){
  await save(base,result)
  return result
 }
-async function ensure(base,opts={}){
- // Queries update the index only when explicitly requested or missing.
- return memoryBarrier(base,async()=> {
-  const current=await load(base)
-  // Every query refreshes changed/deleted source fingerprints. Unchanged
-  // files reuse their previous parsed symbols without reading file bodies.
-  return opts.update||!current||opts.refresh!==false?await indexUnlocked(base,opts):current
- })
+// Share one in-flight refresh, never cache a completed query by time.
+// A forced rebuild stays on the original per-root writer queue.
+const refreshing = new Map()
+export function invalidateWorkspaceReads(){ refreshing.clear() }
+function ensure(base,opts={}){
+ if(opts.update) refreshing.delete(base)
+ else if(refreshing.has(base)) return refreshing.get(base)
+ const current=memoryBarrier(base,()=>indexUnlocked(base,opts))
+ if(!opts.update){
+  refreshing.set(base,current)
+  const release=()=>{if(refreshing.get(base)===current)refreshing.delete(base)}
+  current.then(release,release)
+ }
+ return current
 }
 function summarize(state,extra={}){
  return {root:state.root,version:state.version,updatedAt:state.updatedAt,
@@ -245,13 +251,16 @@ function resolveImports(state){
 function projectedEntries(state,args){
  const query=(args.query||'').toLowerCase()
  const limit=bounded(args.limit,100,1,500)
+ const offset=bounded(args.offset,0,0,MAX_PROJECT_SYMBOLS)
+ let seen=0
  const results=[]
  for(const [file,row] of allEntries(state)){
   if(args.language&&row.language.toLowerCase()!==String(args.language).toLowerCase())continue
   for(const x of row.symbols){
    if(query&&!x.name.toLowerCase().includes(query))continue
+   if(seen++<offset)continue
+   if(results.length>=limit)return {results,truncated:true,nextOffset:offset+results.length}
    results.push({file,language:row.language,parser:row.parser,confidence:row.confidence,...x})
-   if(results.length>=limit)return {results,truncated:true}
   }
  }
  return {results,truncated:false}

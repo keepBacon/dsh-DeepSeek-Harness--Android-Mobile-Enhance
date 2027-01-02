@@ -1,6 +1,7 @@
 // P0: Single Android/desktop process entrypoint for the development stack.
 // Project commands run without a shell; Android app-private scripts and ELF
 // binaries enter the established system-linker bridge.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstat, realpath } from 'node:fs/promises'
 import { delimiter, isAbsolute, join, resolve, sep } from 'node:path'
 import { androidToolLaunch } from './dsh-android-tool-spawn.mjs'
@@ -69,12 +70,51 @@ export async function devLaunch(command,args=[],opts={}) {
  return {...launch,requestedCommand:command,resolvedCommand:choice.binary,cwd,env}
 }
 export async function devRun(command,args=[],opts={}) {
+ const parent=foreground.getStore()
+ const signal=parent&&opts.signal?AbortSignal.any([parent,opts.signal]):parent||opts.signal
  const launch=await devLaunch(command,args,opts)
  const result=await boundedSpawn(launch.command,launch.args,{
   cwd:launch.cwd,env:launch.env,timeoutMs:clamp(opts.timeoutMs,30000,100,3600000),
   maxOutputBytes:clamp(opts.maxOutputBytes,131072,1024,1048576),
-  signal:opts.signal,onData:opts.onData,captureTail:opts.captureTail===true,killTree:true,
+  signal,onData:opts.onData,captureTail:opts.captureTail===true,killTree:true,
  })
  return {...result,requestedCommand:command,resolvedCommand:launch.resolvedCommand,bridged:launch.bridged,
   command:launch.command,args:launch.args,ok:result.exitCode===0&&!result.timedOut&&!result.cancelled}
+}
+
+// Per toolbox process. Only synchronous foreground calls enter this queue,
+// so returning a task ID never ties its background lifetime to the RPC.
+const foreground = new AsyncLocalStorage()
+const waiting = []
+let running = 0
+const slots = 3
+function acquire(signal) {
+ signal.throwIfAborted()
+ if (running < slots) { running++; return Promise.resolve() }
+ if (waiting.length >= 12) throw Error('Tool queue full. No command started.')
+ return new Promise((resolve,reject)=>{
+  const cancel=()=>{
+   const i=waiting.indexOf(grant)
+   if(i>=0) waiting.splice(i,1)
+   reject(signal.reason)
+  }
+  function grant(){
+   signal.removeEventListener('abort',cancel)
+   resolve()
+  }
+  waiting.push(grant)
+  signal.addEventListener('abort',cancel,{once:true})
+ })
+}
+export async function runForeground(signal, budgetMs, task) {
+ const deadline=AbortSignal.timeout(budgetMs)
+ const combined=signal?AbortSignal.any([signal,deadline]):deadline
+ await acquire(combined)
+ try {
+  combined.throwIfAborted()
+  return await foreground.run(combined,task,combined)
+ } finally {
+  if(waiting.length) waiting.shift()()
+  else running--
+ }
 }

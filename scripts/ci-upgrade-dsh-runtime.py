@@ -2,7 +2,7 @@
 """Rebuild the complete published DSH JS dependency tree for Android ARM64.
 
 The old signed APK is used ONLY as the trusted Android native ABI/tool seed.
-Never retain the 0.1.5 DSH module graph. Resolve a consistent 0.2.2-rc.5
+Never retain the 0.1.5 DSH module graph. Resolve a consistent 0.3.0-rc.4
 package-lock and validate every declared DSH/Cordis component before replacing
 the staged node_modules directory. No NPM install scripts execute here.
 """
@@ -16,8 +16,8 @@ import subprocess
 import sys
 import tarfile
 
-VERSION = "0.2.2-rc.5"
-COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
+VERSION = "0.3.0-rc.4"
+COMMIT = "22a53e17f6b4c38096bfa655da76c46f2f9887b3"
 REPO_URL = "https://github.com/deepseek-ai/deepseek-harness.git"
 PNPM_VERSION = "11.28.5"
 
@@ -433,7 +433,7 @@ def install_release(stage, work, repo):
     if not compatibility.is_file():
         raise ValueError("missing Android runtime compatibility manifest")
     compat=json.loads(compatibility.read_text())
-    if compat.get("dsh") not in ("0.1.5-rc.2",VERSION):
+    if compat.get("dsh") not in ("0.1.5-rc.2","0.2.2-rc.5",VERSION):
         raise ValueError("unexpected source Android DSH compatibility version")
     compat.update({
         "dsh":VERSION,
@@ -442,7 +442,8 @@ def install_release(stage, work, repo):
         "cordisVendorLocked":True,
         "cordisSingletonValidated":True,
         "dshNpmLockSha256":hashlib.sha256((work/"package-lock.json").read_bytes()).hexdigest(),
-        "nodeMinimumVersion":"24.9.0",
+        "nodeMinimumVersion":"24.22.3",
+        "nodeEngineRange":"^24.22.3 || >=26.13.1",
         "upgradeSource":"full-verified-npm-release-family",
     })
     compatibility.write_text(json.dumps(compat,indent=2)+"\n")

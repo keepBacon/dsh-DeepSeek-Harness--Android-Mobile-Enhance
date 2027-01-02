@@ -53,7 +53,8 @@ function payload(result){
   return result.structuredContent??JSON.parse(result.content.find(x=>x.type==='text').text);
 }
 async function test(kind,dir){
-  const node=join(prefix,'bin/node');
+  const hostSmoke=process.argv.includes('--host-smoke');
+  const node=hostSmoke?process.execPath:join(prefix,'bin/node');
   const script=join(prefix,'libexec/dsh-mobile',kind==='mobile'?'toolbox-mcp.mjs':'basic-toolbox-mcp.mjs');
   const service=open(node,[script],dir,{...process.env,TERMUX__PREFIX:prefix,PREFIX:prefix,HOME:dir,TMPDIR:dir});
   try{
@@ -76,6 +77,18 @@ async function test(kind,dir){
     async function call(name,args){
       assert.ok(names.includes(name),'missing tool '+name);
       return payload(await service.request('tools/call',{name,arguments:args}))
+    }
+    if(hostSmoke){
+      const request=kind==='mobile'
+        ?{name:'workspace_symbols',arguments:{root:dir,limit:1}}
+        :{name:'base_convert',arguments:{data:'wire',from:'utf8',to:'base64'}};
+      const reply=await service.request('tools/call',request);
+      assert(!reply.isError,reply.content[0].text);
+      assert.equal(reply.content[0].text,JSON.stringify(reply.structuredContent));
+      if(kind==='basic')assert.equal(reply.structuredContent.value,Buffer.from('wire').toString('base64'));
+      else assert(Array.isArray(reply.structuredContent.results));
+      console.log('[DSH] packaged SDK stdio initialize, tools/list and tools/call OK',kind);
+      return;
     }
     const unknown=await service.request('tools/call',{name:'__dsh_missing_wire_tool__',arguments:{}});
     assert.equal(unknown.isError,true,'unknown tool must return isError');

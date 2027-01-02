@@ -1,0 +1,34 @@
+name: Verify Android plugin update integration
+on:
+  push:
+    branches: ['feature/upgrade-dsh-v0.3.0-rc.4-android']
+    paths:
+      - '.github/workflows/validate-plugin-updates.yml'
+      - 'scripts/*plugin-versions*.mjs'
+      - 'scripts/plugin-discovery.mjs'
+permissions:
+  contents: read
+jobs:
+  published-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check published Host and browser bundles against Android patch anchors
+        run: |
+          set -euo pipefail
+          export SDK="$RUNNER_TEMP/dsh-plugin-contract"
+          mkdir -p "$SDK"
+          for package in dsh-plugin-manager dsh-client-ui-plugin-manager; do
+            mkdir "$SDK/$package"
+            archive=$(npm pack --silent --ignore-scripts "@deepseek-ai/$package@0.3.0-rc.4")
+            tar -xzf "$archive" --strip-components=1 -C "$SDK/$package"
+          done
+          node scripts/patch-plugin-versions.mjs "$SDK"
+          node scripts/patch-plugin-versions.mjs "$SDK"
+          node scripts/test-plugin-versions.mjs "$SDK"
+          npm install --prefix "$RUNNER_TEMP/plugin-render" --ignore-scripts --no-audit --no-fund --no-save --package-lock=false react@19.3.1 react-dom@19.3.1 scheduler@0.28.0
+          node scripts/test-plugin-versions-render.mjs "$SDK" "$RUNNER_TEMP/plugin-render"

@@ -91,3 +91,23 @@ failure, not as a GitHub login issue. Likewise, report `gh api` failures
 separately from Git transport failures.
 
 No automatic credential changes, profile reset or TLS bypass are authorized.
+
+### Git plugin URL resolution
+
+`ERR_PNPM_GIT_RESOLVE_FAILED` is a resolver error, not evidence of a
+particular Android defect. Check that the owner/repository and optional ref
+exist before retrying. For example, the public Jet Hub repository is
+`github:iJetLi/dsh-providers-hub`; the Model Monitor repository is
+`github:Yannis931123/dsh-model-monitor`. A missing/private repository,
+authentication, DNS or CA error can produce the same pnpm summary.
+
+The Android subprocess adapter recognizes both user-0 paths
+(`/data/data/<app>/files` and `/data/user/0/<app>/files`), restores the
+necessary runtime paths when a child supplies a reduced environment, and
+preserves explicit CA and proxy choices. It does not restore stripped tokens
+or proxy credentials. Explicit build-script approval and TLS verification
+remain in force.
+
+Host regression tests exercise these paths, reduced environments, and
+the implicit Node fork launcher. On an Android device, still verify the
+correct repository with `git ls-remote` before testing plugin installation.

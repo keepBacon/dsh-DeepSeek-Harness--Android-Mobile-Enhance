@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Published 0.2.2-rc.5 DSH Cordis/MCP/ToolRuntime wire acceptance.
+ * Published, pinned DSH Cordis/MCP/ToolRuntime wire acceptance.
  *
  * Real SDK stdio child + Streamable HTTP endpoint, no fake Client or
  * synthetic tool responses. This is a Node integration test: Android app-UID
@@ -21,10 +21,14 @@ if (!graph || !fixtureRoot) {
   console.error('usage: DSH_MCP_WIRE_FIXTURE_ROOT=<sdk root> node test-android-official-mcp-wire-parity.mjs <node_modules-dir>')
   process.exit(2)
 }
+const release = process.argv[3] ?? '0.2.2-rc.5'
+const modern = release === '0.3.0-rc.4'
+const cordisVersion = { '0.2.2-rc.5': '4.1.0', '0.3.0-rc.4': '4.2.1' }[release]
+assert.ok(cordisVersion, 'unreviewed DSH wire release')
 const installed = name => join(resolve(graph), name)
 const entry = name => {
   const pkg = JSON.parse(readFileSync(join(installed(name), 'package.json'), 'utf8'))
-  assert.equal(pkg.version === '0.2.2-rc.5' || name === '@deepseek-ai/cordis', true, name + ' release mismatch')
+  assert.equal(pkg.version, name === '@deepseek-ai/cordis' ? cordisVersion : release, name + ' release mismatch')
   const declaration = pkg.exports?.['.'] ?? pkg.main
   const file = typeof declaration === 'string' ? declaration : declaration?.default ?? declaration?.import
   assert.equal(typeof file, 'string', name + ' missing compiled entry')
@@ -33,14 +37,14 @@ const entry = name => {
 const fixtureRequire = createRequire(join(resolve(fixtureRoot), 'package.json'))
 const fixtureImport = name => import(pathToFileURL(fixtureRequire.resolve(name)).href)
 const [
-  { Context }, SystemPrompt, ToolRuntime, NativeToolExecutor,
+  { Context }, SystemPrompt, ToolRuntime, nativeModule,
   { ToolCallId }, { ToolExecutionPipeline }, MCP,
   { McpServer, createMcpHandler }, { serveStdio }, { toNodeHandler }, { z },
 ] = await Promise.all([
   import(entry('@deepseek-ai/cordis')),
   import(entry('@deepseek-ai/dsh-system-prompt')).then(m => m.default),
   import(entry('@deepseek-ai/dsh-tools')).then(m => m.default),
-  import(entry('@deepseek-ai/dsh-tool-executor-native')),
+  import(entry(modern ? '@deepseek-ai/dsh-tool-registry-native' : '@deepseek-ai/dsh-tool-executor-native')),
   import(entry('@deepseek-ai/dsh-llm')),
   import(pathToFileURL(resolve(installed('@deepseek-ai/dsh-tools'), 'lib/pipeline.js')).href),
   import(entry('@deepseek-ai/dsh-mcp-client')),
@@ -106,9 +110,15 @@ try {
   assert.ok(address && typeof address !== 'string', 'HTTP MCP server address missing')
 
   ctx = new Context()
+  if (modern) {
+    const { default: PersistedSessionDataService } = await import(entry('@deepseek-ai/dsh-session-data-persisted'))
+    const { default: SessionProjectionRegistry } = await import(entry('@deepseek-ai/dsh-session-projection'))
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+  }
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(modern ? nativeModule : nativeModule.NativeToolExecutor)
 
   const stdio = MCP.Config({
     serverName:'android_stdio', transport:'stdio',
@@ -133,7 +143,7 @@ try {
     console.error('[DSH] server handshake cause:', error?.cause?.stack ?? error?.cause)
     throw error
   }
-  const names = ctx.tools.schemas().map(item => item.name)
+  const names = (modern ? ctx.tools.getAll() : ctx.tools.schemas()).map(item => item.name)
   for (const name of ['mcp__android_stdio__sum', 'mcp__android_stdio__broken', 'mcp__android_http__echo']) {
     assert.ok(names.includes(name), 'tool not discovered: ' + name)
   }
@@ -143,6 +153,18 @@ try {
   const execute = async (name, args) => {
     // Published, production ToolExecutionPipeline; no test-only package and
     // no mock/model-bypassing MCP transport implementation.
+    if (modern) {
+      // 0.3 routes a raw model call through the production root registry,
+      // which owns lookup, approval/guards, dispatch and result settlement.
+      const id = ToolCallId('android-wire-' + ++seq)
+      const settled = await ctx.tools.execute({
+        calls: [{ type:'tool-call', id, name, arguments:JSON.stringify(args) }],
+        signal:new AbortController().signal,
+      })
+      assert.equal(settled.results.length, 1)
+      assert.equal(settled.results[0].callId, id)
+      return settled.results[0].result
+    }
     const pipeline = new ToolExecutionPipeline(ctx)
     const prepared = await pipeline.prepare({
       name, arguments:args, signal:new AbortController().signal,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Published DSH 0.2.2-rc.5 Remote bridge acceptance, from real Browser Client
+ * Published, pinned DSH Remote bridge acceptance, from real Browser Client
  * module handoffs to real Host /api requests and GoalService side effects.
  *
  * Based on the upstream packages/api/remotes/tests/built-lib.e2e.ts topology
@@ -25,6 +25,10 @@ if (!graph) {
   console.error('usage: node test-android-official-remote-wire-parity.mjs <node_modules>')
   process.exit(2)
 }
+const release = process.argv[3] ?? '0.2.2-rc.5'
+const modern = release === '0.3.0-rc.4'
+const cordisVersion = { '0.2.2-rc.5': '4.1.0', '0.3.0-rc.4': '4.2.1' }[release]
+assert.ok(cordisVersion, 'unreviewed DSH remote release')
 const root = resolve(graph)
 const requireRoot = createRequire(join(root, 'package.json'))
 const zod = requireRoot('zod')
@@ -32,7 +36,7 @@ const packageAt = name => join(root, name)
 const packageJson = name => JSON.parse(readFileSync(join(packageAt(name), 'package.json'), 'utf8'))
 function entry(name, subpath = '.') {
   const manifest = packageJson(name)
-  assert.equal(manifest.version, name === '@deepseek-ai/cordis' ? '4.1.0' : '0.2.2-rc.5',
+  assert.equal(manifest.version, name === '@deepseek-ai/cordis' ? cordisVersion : release,
     'cross-release package in actual test graph: ' + name)
   const target = manifest.exports?.[subpath] ?? (subpath === '.' ? manifest.main : undefined)
   const file = typeof target === 'string' ? target : target?.default ?? target?.browser ?? target?.node
@@ -110,6 +114,10 @@ try {
   await host.plugin(credentialsLocal.LocalCredentialProvider, {
     path: credentialsPath, watch: false,
   })
+  if (modern) {
+    const { default: SessionData } = await import(entry('@deepseek-ai/dsh-session-data-persisted'))
+    await host.plugin(SessionData)
+  }
   await host.plugin({ inject: connectionHost.inject, apply: connectionHost.apply })
   await host.plugin(registryHostModule.default)
   await host.plugin(projectionsModule.default)
@@ -121,9 +129,19 @@ try {
   host.typert.register(goalTypert.TYPERT)
   host.typert.register(settingsTypert.TYPERT)
 
-  const { Session, SessionId } = sessionModule
-  const makeAgent = (name) => {
-    const session = new Session(SessionId(name))
+  const { SessionId } = sessionModule
+  const { Session } = modern
+    ? await import(entry('@deepseek-ai/dsh-session-store')) : sessionModule
+  const makeAgent = async (name) => {
+    const id = SessionId(name)
+    let session
+    if (modern) {
+      const data = await host.sessionData.create(sessionModule.buildSessionHeader(id), {})
+      host.effect(() => () => data.close())
+      session = Session.fromData(data, { mode:'create' })
+    } else {
+      session = new Session(id)
+    }
     return {
       id: session.id, options: {}, session, ctx: host.extend(),
       status: 'idle', acceptsNextStep: false,
@@ -134,8 +152,8 @@ try {
       whenIdle() { return Promise.resolve() },
     }
   }
-  const rootAgent = makeAgent('android-parity-root')
-  const scopedAgent = makeAgent('android-parity-scoped')
+  const rootAgent = await makeAgent('android-parity-root')
+  const scopedAgent = await makeAgent('android-parity-scoped')
   host.agents.register(rootAgent)
   host.agents.register(scopedAgent)
 
@@ -143,6 +161,24 @@ try {
   assert.equal(apiRoutes.length, 1, 'Host did not install exactly one official /api route')
   const route = apiRoutes[0]
   server = createServer((req, res) => {
+    if (modern) {
+      // Match the upstream built-lib test: the normal Host middleware owns
+      // authentication, then the Connection service admits the request peer.
+      void host.waterfall(host.webServer, 'webserver/request', req, res, async () => {
+        const admission = host.connection.admit(req)
+        if ('rejection' in admission) {
+          res.writeHead(admission.rejection)
+          res.end()
+          return
+        }
+        await route.handler(req, res, admission.peer)
+      }).catch(error => {
+        if (!res.headersSent) res.writeHead(500)
+        res.end('fixture HTTP handler failure')
+        console.error('[DSH remote] Host route error:', String(error))
+      })
+      return
+    }
     if ((req.url ?? '/').startsWith('/?')) {
       if (host.connection.authorizeIndex(req, res)) {
         res.writeHead(200, { 'content-type':'text/html' })
@@ -166,9 +202,24 @@ try {
 
   // Reject unauthenticated remote traffic. The browser must exchange the
   // exact startup URL for the official persistent HttpOnly auth cookie.
+  originalDocument = Object.getOwnPropertyDescriptor(globalThis,'document')
+  originalWindow = Object.getOwnPropertyDescriptor(globalThis,'window')
+  originalLocation = Object.getOwnPropertyDescriptor(globalThis,'location')
+  globalThis.document = { baseURI: origin + '/' }
+  let start
+  if (modern) {
+    const tokenProvider = await import(entry('@deepseek-ai/dsh-host-authentication-token'))
+    await host.plugin(tokenProvider, { cookieMaxAgeDays:30 }).await()
+    const entries = []
+    host.emit(host.webServer, 'webserver/entry-url', origin + '/', entries)
+    assert.equal(entries.length, 1, 'Host token plugin must contribute exactly one launch URL')
+    start = entries[0].url
+  } else {
+    start = host.connection.authenticatedUrl(origin)
+  }
   const anonymous = await originalFetch(origin + '/api', {redirect:'manual'})
   assert.equal(anonymous.status,401,'untrusted browser was admitted to Host /api')
-  const start = host.connection.authenticatedUrl(origin)
+  await anonymous.text()
   assert.ok(start.includes('token='), 'Host did not mint a bootstrap URL')
   const login = await originalFetch(start, {redirect:'manual'})
   assert.equal(login.status,303,'Host bootstrap token exchange failed')
@@ -176,10 +227,6 @@ try {
   assert.ok(setCookie && setCookie.includes('HttpOnly'), 'browser auth cookie missing HttpOnly')
   const cookie = setCookie.split(';',1)[0]
 
-  originalDocument = Object.getOwnPropertyDescriptor(globalThis,'document')
-  originalWindow = Object.getOwnPropertyDescriptor(globalThis,'window')
-  originalLocation = Object.getOwnPropertyDescriptor(globalThis,'location')
-  globalThis.document = { baseURI: origin + '/' }
   globalThis.location = { hostname:'127.0.0.1', origin, search:'' }
   globalThis.fetch = (input, init = {}) => {
     const headers = new Headers(init.headers)
@@ -213,7 +260,9 @@ try {
   client = new Context()
   for (const name of bundles) {
     const plugin = installBundle(name)
-    await client.plugin({ inject: plugin.inject, apply: plugin.apply })
+    const config = modern && name === '@deepseek-ai/dsh-client-connection'
+      ? { recovery: { get: () => undefined } } : undefined
+    await client.plugin({ inject: plugin.inject, apply: plugin.apply }, config)
   }
   client.typert.contexts.registerClient('agent',{
     identity: candidate => 'parityAgentId' in candidate ? candidate.parityAgentId : undefined,

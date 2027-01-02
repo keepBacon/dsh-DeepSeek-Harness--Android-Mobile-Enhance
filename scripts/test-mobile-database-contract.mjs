@@ -16,7 +16,7 @@ const nativeBuild=read('scripts/ci-assemble-github-runtime.py');
 assert.match(basicTools,/function archiveBinary\(\)/);
 assert.match(basicTools,/bin\/7zz/);
 assert.match(basicTools,/function fileMagicEnv\(\)/);
-assert.match(basicTools,/import \{ devRun \} from '\.\/dsh-dev-process\.mjs'/);
+assert.match(basicTools,/import \{ devRun, runForeground \} from '\.\/dsh-dev-process\.mjs'/);
 assert.match(basicTools,/await devRun\(cmd,args/);
 assert.match(read('scripts/dsh-android-tool-spawn.mjs'),/DSH_ANDROID_STANDALONE/);
 execFileSync(process.execPath,['--test',new URL('./test-android-mcp-tool-launch.mjs',import.meta.url).pathname],{stdio:'inherit'});

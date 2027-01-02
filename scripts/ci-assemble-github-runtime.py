@@ -49,7 +49,7 @@ TOOL_SEEDS = (
     # Linux x86_64 user-mode emulator, not a Windows DLL loader or KVM.
     "qemu-user-x86-64",
     "lua-language-server",
-    # DSH 0.2.2 requires Node >=24.9; refresh the Android ELF, not just JS.
+    # DSH 0.3.0 requires Node ^24.22.3 or >=26.13.1; refresh ARM64 ELF.
     "nodejs", "npm",
 )
 TOOL_COMMANDS = (
@@ -90,7 +90,9 @@ SCRIPT_MAP = {
     "dsh-android-sandbox-runner.sh": "android-sandbox-runner.sh",
     "dsh-android-exec.sh": "android-exec.sh",
     "dsh-android-plugin-git-spawn.cjs": "dsh-android-plugin-git-spawn.cjs",
+    "dsh-android-lifecycle-bin.cjs": "dsh-android-lifecycle-bin.cjs",
     "dsh-android-bash-env.sh": "android-bash-env.sh",
+    "dsh-android-package-lifecycle.sh": "android-package-lifecycle.sh",
     "dsh-android-python-subprocess.py": "dsh-android-python-subprocess.py",
 }
 
@@ -313,14 +315,15 @@ def fetch_packages(stage, workspace):
         entry = stage / "usr/bin" / cli
         if not (entry.is_file() or entry.is_symlink()):
             raise ValueError("Termux package manager entrypoint missing: " + cli)
-    # The published DSH CLI enforces engines.node >=24.9.0. Retaining the
+    # The published DSH CLI enforces ^24.22.3 || >=26.13.1. Retaining the
     # signed seed's Node 22 is not an upgrade even with a correct JS graph.
     node_package = next((p for p in manifest if p["package"] == "nodejs"), None)
     if not node_package:
-        raise ValueError("DSH 0.2.2 requires refreshed native Termux nodejs")
+        raise ValueError("DSH 0.3.0 requires refreshed native Termux nodejs")
     node_version = re.match(r"^(\d+)\.(\d+)\.(\d+)", node_package["version"] or "")
-    if not node_version or tuple(map(int, node_version.groups())) < (24, 9, 0):
-        raise ValueError("Termux nodejs below required 24.9.0: " + str(node_package["version"]))
+    version_tuple = tuple(map(int, node_version.groups())) if node_version else (0, 0, 0)
+    if not ((version_tuple[0] == 24 and version_tuple >= (24, 22, 3)) or version_tuple >= (26, 13, 1)):
+        raise ValueError("Termux nodejs outside required ^24.22.3 || >=26.13.1: " + str(node_package["version"]))
     node_elf = stage / "usr/bin/node"
     with node_elf.open("rb") as node_file:
         hdr = node_file.read(20)
@@ -498,6 +501,31 @@ def overlay_sources(stage, source):
             raise ValueError("existing non-symlink wrapper " + command)
         os.symlink("../termux-wrapper", alias)
 
+def install_toolbox_sdk(stage, workspace):
+    """The current Host graph does not expose the v1 MCP server SDK.
+    Keep this dependency private to the two stdio toolboxes.
+    """
+    root = workspace / "mcp-toolbox-sdk"
+    root.mkdir()
+    name, version = "@modelcontextprotocol/sdk", "1.25.3"
+    (root / "package.json").write_text(json.dumps({
+        "name": "dsh-mobile-toolbox-runtime", "private": True,
+        "dependencies": {name: version},
+    }))
+    subprocess.run(["npm", "install", "--ignore-scripts", "--omit=dev",
+                    "--no-audit", "--no-fund", "--no-bin-links", "--package-lock=true"],
+                   cwd=root, check=True, timeout=240)
+    package = root / "node_modules" / name / "package.json"
+    manifest = json.loads(package.read_text())
+    if manifest["name"] != name or manifest["version"] != version:
+        raise ValueError("incorrect toolbox MCP SDK")
+    if any(root.rglob("*.node")):
+        raise ValueError("unexpected Linux native module in toolbox SDK")
+    lock = root / "package-lock.json"
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    shutil.copytree(root, stage / "usr/lib/dsh-mcp-tools", symlinks=True)
+    return {"version": version, "lockSha256": digest}
+
 def install_typescript(stage, workspace):
     archive = workspace / "typescript.tgz"
     # This pure-JavaScript dependency is required by the user's Code Engine AST.
@@ -624,7 +652,7 @@ def main():
                         args.repo / "runtime-release-family.json")
         # Older validation workflows still point at the checked-in 0.1.5
         # family lock. During this ephemeral builder job they must validate
-        # against the *generated 0.2.2* lock, not the legacy source baseline.
+        # against the *generated 0.3.0* lock, not the legacy source baseline.
         # Both paths are copied from the exact same pinned upstream manifest;
         # no package/version checks are disabled.
         shutil.copyfile(stage / "usr/lib/dsh-release-family.json",
@@ -637,13 +665,34 @@ def main():
         # rely on the Termux execution bridge for nested CLI commands.
         subprocess.run(
             ["node", str(args.repo / "scripts/android-runtime-patch.mjs"), str(stage / "usr")],
-            check=True, env={**os.environ, "DSH_TARGET_VERSION": "0.2.2-rc.5",
+            check=True, env={**os.environ, "DSH_TARGET_VERSION": "0.3.0-rc.4",
                              "DSH_COMPAT_ONLY_PACKAGES": "@deepseek-ai/dsh-terminal-bash,@deepseek-ai/dsh-sandbox-local,@deepseek-ai/dsh-bash-local,@deepseek-ai/dsh-subprocess-local,node-addon-require-builtin,@deepseek-ai/node-addon-system,@deepseek-ai/dsh-session-persistence-jsonl,@deepseek-ai/dsh-fs-local,@deepseek-ai/dsh-attachment-local,@deepseek-ai/dsh-ptc-runtime-node,@deepseek-ai/dsh-tool-subagent,@deepseek-ai/dsh-subagent,@deepseek-ai/dsh-base,@deepseek-ai/dsh-web-app,@deepseek-ai/dsh-client-ui-settings-subagent,@deepseek-ai/dsh-subagent-codex"})
+        # Check the actual pinned Host and UI after the compat-only pass.
+        sdk = str(stage / "usr/lib/node_modules/@deepseek-ai")
+        for script in ("patch-plugin-versions.mjs", "test-plugin-versions.mjs"):
+            subprocess.run(["node", str(args.repo / "scripts" / script), sdk], check=True, timeout=45)
+        # Render the staged UI with React DOM in the build workspace only.
+        render_deps = workspace / "plugin-render-deps"
+        subprocess.run(["npm", "install", "--prefix", str(render_deps), "--ignore-scripts",
+                        "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
+                        "react@19.3.1", "react-dom@19.3.1", "scheduler@0.28.0"], check=True, timeout=150)
+        subprocess.run(["node", str(args.repo / "scripts/test-plugin-versions-render.mjs"),
+                        sdk, str(render_deps)], check=True, timeout=45)
         patch_web_fetch_limits(stage)
         stage_modsearch(stage, workspace)
         install_typescript(stage, workspace)
+        sdk_audit = install_toolbox_sdk(stage, workspace)
         pyright_audit = install_pyright(stage, workspace)
         install_luau_analysis_runtime(stage, workspace)
+        # Use the runner's Node with the exact staged JS dependencies. The
+        # Android node executable is not a Linux host binary.
+        prefix = str((stage / "usr").resolve())
+        test_env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        test_env.update({"PREFIX": prefix, "TERMUX__PREFIX": prefix})
+        subprocess.run(["node", str(args.repo / "scripts/test-dsh-project-index.mjs")],
+                       check=True, env=test_env, timeout=180)
+        subprocess.run(["node", str(args.repo / "scripts/test-android-mcp-wire.mjs"),
+                        prefix, "--host-smoke"], check=True, env=test_env, timeout=90)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         # Keep symbolic links intact. Never dereference Android-only targets.
         with tarfile.open(args.output, "w:xz", preset=0) as archive:
@@ -656,6 +705,7 @@ def main():
             "upgradedDshFamily": family_audit,
             "androidPackageArchives": manifest,
             "pyright": pyright_audit,
+            "toolboxSdk": sdk_audit,
             "aptAbi": abi_report,
             "limits": "Native Android ELF loadability / WebUI still require device smoke",
         }, indent=2) + "\n")

@@ -14,7 +14,7 @@ android {
     // (the embedded engine, bash, and every child command would need linker64
     // wrappers); 34 keeps native exec working on Android 15/16 devices.
     targetSdk = 34
-    versionCode = providers.gradleProperty("dshUpgradeVersionCode").orNull?.toIntOrNull() ?: 37
+    versionCode = providers.gradleProperty("dshUpgradeVersionCode").orNull?.toIntOrNull() ?: 62
     versionName = "0.1.2"
   }
 
@@ -61,6 +61,8 @@ tasks.whenTaskAdded {
 }
 
 dependencies {
+  testImplementation("junit:junit:4.13.2")
+  testImplementation("org.json:json:20240303")
   implementation("androidx.activity:activity-ktx:1.9.3")
   implementation("org.apache.commons:commons-compress:1.27.1")
   implementation("org.tukaani:xz:1.10")
