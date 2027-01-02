@@ -26,17 +26,6 @@ jobs:
             archive=$(npm pack --silent --ignore-scripts "@deepseek-ai/$package@0.3.0-rc.4")
             tar -xzf "$archive" --strip-components=1 -C "$SDK/$package"
           done
-          node --input-type=module <<'JS'
-          import { readFileSync } from 'node:fs'
-          for(const [file,anchors] of [
-            ['dsh-plugin-manager/lib/index.js',['async listVersions(', 'which lists no versions','versionLookupConcurrency','async askRegistries(','async registries(']],
-            ['dsh-client-ui-plugin-manager/lib/client.js',['.listVersions(', 'checkAllVersions(', 'openGitUpdate:', 'openUpdate:', '.update===','data-plugin-versions','versionChecks','prerelease']]
-          ]){
-            const source=readFileSync(process.env.SDK+'/'+file,'utf8')
-            console.log(file,source.length)
-            for(const key of anchors){
-              const idx=source.indexOf(key)
-              console.log(key,source.split(key).length-1,idx<0?'':source.slice(Math.max(0,idx-70),idx+145).replace(/\s+/g,' '))
-            }
-          }
-          JS
+          node scripts/patch-plugin-versions.mjs "$SDK"
+          node scripts/patch-plugin-versions.mjs "$SDK"
+          node scripts/test-plugin-versions.mjs "$SDK"
