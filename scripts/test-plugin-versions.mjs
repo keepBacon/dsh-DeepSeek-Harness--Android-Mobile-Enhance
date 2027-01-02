@@ -145,7 +145,7 @@ console.log('Floating GitHub, archive, link, metadata, timeout, fallback and rea
 
 if (process.argv[2]) {
   const server = readFileSync(process.argv[2]+'/dsh-plugin-manager/lib/index.js','utf8')
-  const body = server.match(/async listVersions\(name, options, signal\) \{[\s\S]+?\n  \}/)?.[0]
+  const body = server.match(/\n([ \t]+)(async listVersions\(name, options, signal\) \{[\s\S]+?\n\1\})/)?.[2]
   assert.ok(body,'Expected the compiled Host version reader')
   // Run the patched method with in-memory profile data, no package install.
   const fixture = {
@@ -159,10 +159,18 @@ if (process.argv[2]) {
   }
   const service = Function(...Object.keys(fixture),'return ({'+body+'})')(...Object.values(fixture))
   Object.assign(service,{listing:()=>[floating],profile:{},versionListLimit:20,versionLookupConcurrency:4})
-  const result = await service.listVersions(floating.name,{})
+  const result = await service.listVersions(floating.name,{}).catch(error => {
+    console.error(body.slice(0,3400))
+    throw error
+  })
   assert.equal(result.status,'listed')
   assert.equal(result.versions[0].version,'3.0.0')
   const client = readFileSync(process.argv[2]+'/dsh-client-ui-plugin-manager/lib/client.js','utf8')
+  const panelIndex = client.indexOf('if(androidManual(pkg))return androidDiscoveryPanel(')
+  assert.ok(panelIndex > 0)
+  const context = client.slice(panelIndex-500,panelIndex)
+  for (const identifier of ['pkg','check','onCheck','busy','listsVersions']) assert.ok(context.includes(identifier),context)
+  assert.ok(client.includes('react_jsx_runtime.jsxs)') || client.includes('react_jsx_runtime.jsxs('))
   const fn = client.match(/function updateCandidate\(list\)\{[^{}]+\}/)?.[0]
   assert.ok(fn,'Expected the patched update selector')
   const select = Function('installable','androidChannel','return '+fn)(v=>v.bundle&&!v.incompatible,api.androidChannel)
