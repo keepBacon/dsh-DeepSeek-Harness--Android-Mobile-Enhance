@@ -96,5 +96,26 @@ if (process.argv[2]) {
   const selectFor = installed => select({status:'listed',installed,versions:[{...rc,incompatible:{}},{...rc,deprecated:'old'},rc]})
   assert.equal(selectFor(version),rc)
   assert.equal(selectFor('0.3.0'),undefined)
+  // Invoke the actual patched dialog action and the controller's rejection path.
+  const action = client.split('openUpdate:').at(-1).split(',openGitUpdate:')[0]
+  const dialogs = []
+  const controller = {
+    getSnapshot: () => ({packages:[pkg],versions:{[name]:{phase:'done',list:{...list,status:'listed'}}}}),
+    openUpdateDialog(...args) { dialogs.push(args) },
+  }
+  Function('androidUpdateSource','return '+action).call(controller,api.androidUpdateSource)(name,rc.version)
+  assert.deepEqual(dialogs,[[name,version,rc.version,{kind:'git',spec:pkg.source.replace(before,after)}]])
+  const method = client.match(/checkVersions\(packageName\)\{const inFlight=.+?(?=async checkAllVersions\()/)?.[0]
+  assert.ok(method,'Expected controller version check')
+  const checks = []
+  const control = {
+    ...controller, versionChecks:new Map(), patchVersions(id,state){ checks.push(state) },
+    ctx:{remote:{pluginManager:{async listVersions(){ throw Error('offline') }}}},
+    ...Function('return ({'+method+'})')(),
+  }
+  await Promise.all([control.checkVersions(name),control.checkVersions(name)])
+  assert.deepEqual(checks.map(c=>c.phase),['checking','done'])
+  assert.equal(checks[1].list.status,'refused')
+  assert.equal(control.versionChecks.size,0)
 }
 console.log('Plugin discovery fixtures passed: 12 GitHub checks = 2 HTTP reads, 20 npm versions = 1 HTTP read, batch peak = 2')

@@ -30,6 +30,7 @@ function host(source) {
     '    const listing = fast ? fast.listing : await this.askRegistries(name, VERSION_LIST_FIELDS,')
   source = replace(source, /const answer = await this\.askRegistries\(spec, VERSION_FIELDS, \[listing\.registry\]/g,
     'const answer = fast ? fast.detail(published.version) : await this.askRegistries(spec, VERSION_FIELDS, [listing.registry]')
+  source = replace(source, 'mapConcurrent(listed, this.versionLookupConcurrency,', 'mapConcurrent(listed, Math.min(2, this.versionLookupConcurrency),')
   return source + '\n' + marker + '\n' + helpers.androidGithub + '\nconst androidVersionLookup = (' + helpers.androidVersionReader + ')();\n'
 }
 function client(source) {
@@ -39,7 +40,7 @@ function client(source) {
   source = replace(source, 'this.getSnapshot().versions[packageName]===void 0', 'androidExpired(this.getSnapshot().versions[packageName])')
   source = replace(source, 'await this.ctx.remote.pluginManager.listVersions(packageName,{})',
     'await Promise.resolve().then(()=>this.ctx.remote.pluginManager.listVersions(packageName,{})).catch(error=>({ok:false,error:{message:String(error?.message??error)}}))')
-  source = replace(source, 'this.openUpdateDialog(packageName,check.list.installed,version,{kind:' + String.fromCharCode(96) + 'registry' + String.fromCharCode(96) + ',registry:check.list.registry})',
+  source = replace(source, 'this.openUpdateDialog(packageName,check.list.installed,version,{kind:`registry`,registry:check.list.registry})',
     'const src=androidUpdateSource(this.getSnapshot().packages.find(item=>item.name===packageName),check.list);if(src)this.openUpdateDialog(packageName,check.list.installed,version,src)')
   source = replace(source, /if\(source.kind===\x60registry\x60\)await this.checkVersions\(update.packageName\)/g, 'await this.checkVersions(update.packageName)')
   source = replace(source, 'version.deprecated===void 0&&!version.prerelease)', 'version.deprecated===void 0&&androidChannel(list.installed,version))')

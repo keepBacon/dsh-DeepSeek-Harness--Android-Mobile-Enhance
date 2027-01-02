@@ -98,7 +98,8 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
       const work = git ? github(origin, name, deadline, valid) : npm(base, registry, name, deadline)
       pending.set(key, work.then(value => {
         // Never retain full registry documents or an unbounded number of manifests.
-        if (value.listing.answer.versions.length <= 100 && JSON.stringify(value.listing.answer.versions.map(value.detail)).length < 65536) {
+        const answer = value.listing.answer
+        if (answer.versions.length <= 100 && JSON.stringify([answer, answer.versions.map(value.detail)]).length < 65536) {
           if (recent.size >= 32) recent.delete(recent.keys().next().value)
           recent.set(key, { value, until: now() + 20000 })
         }
@@ -127,7 +128,10 @@ export function androidCanList(pkg) {
 }
 export function androidUpdateSource(pkg, list) {
   if (!androidCanList(pkg) || pkg.version !== list.installed) return
-  if (pkg.update === 'registry') return { kind: 'registry', registry: list.registry }
+  if (pkg.update === 'registry') {
+    if (list.registry?.startsWith('https://github.com/') && /\/commit\/[a-f0-9]{40}$/i.test(list.registry)) return
+    return { kind: 'registry', registry: list.registry }
+  }
   const origin = androidGithub(pkg.source)
   const prefix = 'https://github.com/' + origin.repo + '/commit/'
   if (!list.registry?.startsWith(prefix)) return

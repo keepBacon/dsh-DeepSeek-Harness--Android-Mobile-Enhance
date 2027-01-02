@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/build-arm64-dsh.yml'
       - 'scripts/ci-assemble-github-runtime.py'
+      - 'scripts/*plugin-versions*.mjs'
       - 'scripts/ci_termux_abi.py'
       - 'scripts/test-ci-termux-abi.py'
       - 'scripts/test-android-git-gh-runtime.py'
@@ -200,7 +201,7 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=58
+          bash ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug -PdshUpgradeVersionCode=59
       - name: Explicitly sign APK with verified original key
         shell: bash
         run: |
@@ -221,7 +222,7 @@ jobs:
             --snapshot app/src/main/assets/snapshot.tar.xz \
             --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" \
             --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" \
-            --version-code 58 \
+            --version-code 59 \
             --family-lock runtime-release-family.json \
             --expected-dsh-version 0.3.0-rc.4
       - name: Create and verify direct APK / distribution ZIP
