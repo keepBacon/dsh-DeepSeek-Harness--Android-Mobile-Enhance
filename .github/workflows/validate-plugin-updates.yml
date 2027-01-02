@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/validate-plugin-updates.yml'
       - 'scripts/*plugin-versions*.mjs'
+      - 'scripts/plugin-discovery.mjs'
 permissions:
   contents: read
 jobs:

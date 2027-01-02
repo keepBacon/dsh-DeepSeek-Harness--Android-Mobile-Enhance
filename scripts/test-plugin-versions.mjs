@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import * as discovery from './plugin-discovery.mjs'
 import * as api from './android-plugin-versions.mjs'
 
 const before = '27dcc885af069d35671079140368b062c5ca698f'
@@ -90,7 +91,77 @@ const host = {
 await api.androidCheckAll(host,(i,total) => { assert.equal(i,++count); assert.equal(total,9) })
 assert.equal(peak,2)
 assert.equal(count,9)
+// VC59 skipped the exact no-hash spec recorded by pnpm. Exercise it through
+// discovery, source validation, the badge and the read-only version panel.
+const floating = { name:'dsh-purge-safe', version:'2.0.5', source:'github:CallMeGuLab/dsh-purge-safe', installed:true, availability:'profile', official:false }
+const remote = { name:floating.name, version:'3.0.0', dsh:{bundle:{patch:'bundle.yml'}} }
+const manual = discovery.androidDiscoveryTarget(floating,floating,undefined,valid)
+assert.equal(manual.manual,true)
+assert.ok(api.androidCanList(floating))
+assert.equal(api.androidUpdateSource(floating,{installed:floating.version}),undefined)
+assert.equal(discovery.androidManual({...floating,official:true}),false)
+assert.equal(discovery.androidManual({...floating,readOnlyReason:'management-required'}),false)
+assert.equal(discovery.androidManual({...floating,availability:'installation'}),false)
+for (const source of ['file:/path/x.zip','link:/path/x','file:../plugins/x']) {
+  const local = {...floating,source}
+  assert.equal(typeof discovery.androidDiscoveryTarget(local,floating,null,valid),'string')
+  assert.deepEqual(discovery.androidDiscoveryTarget(local,floating,'CallMeGuLab/dsh-purge-safe',valid),manual)
+  assert.deepEqual(discovery.androidDiscoveryTarget(local,{...floating,repository:{url:'git+https://github.com/CallMeGuLab/dsh-purge-safe.git',directory:'modules/a'}},null,valid).origin,
+    {repo:'CallMeGuLab/dsh-purge-safe',file:'modules/a/package.json'})
+}
+for(const source of ['github:org/plugin#main','git@github.com:org/plugin.git','git+ssh://git@github.com/org/plugin.git#v1','https://github.com/org/plugin/archive/refs/heads/main.zip','https://codeload.github.com/org/plugin/tar.gz/main']) {
+  assert.equal(discovery.androidRepository(source)?.repo,'org/plugin')
+}
+for(const bad of ['https://github.com.evil.invalid/a/b','https://user:secret@github.com/a/b','a/b#path:../x','https://localhost/dev/b','../b','a/..','a/b#path:%2e%2e','a//b']) {
+  assert.equal(discovery.androidRepository(bad),undefined)
+}
+let requests = []
+const mock = async url => {
+  requests.push(url)
+  assert.equal(url,'https://raw.githubusercontent.com/CallMeGuLab/dsh-purge-safe/HEAD/package.json')
+  return Response.json(remote)
+}
+const readOnly = api.androidVersionReader(mock)
+const revision = await readOnly.read(floating.name,manual,null,null,null,valid)
+assert.deepEqual(revision.listing.answer.versions,['3.0.0'])
+assert.equal(requests.length,1)
+const recovered = await api.androidVersionReader(async url => url.startsWith('https://api.github.com/') ?
+  Response.json(remote) : new Response('',{status:503})).read(floating.name,manual,null,null,null,valid)
+assert.deepEqual(recovered.listing.answer.versions,['3.0.0'])
+const stale = await api.androidVersionReader(async () => Response.json({...remote,name:'not-the-package'}))
+  .read(floating.name,manual,null,null,null,valid)
+assert.equal(stale.status,'refused')
+const panel = discovery.androidDiscoveryPanel((tag,props)=>({tag,props}),floating,
+  {phase:'done',list:{status:'listed',versions:[remote],registry:revision.listing.registry}},()=>{},false,{})
+assert.match(JSON.stringify(panel),/发现新版本 3\.0\.0/)
+assert.match(JSON.stringify(panel),/手动更新/)
+const stuck = {getSnapshot:()=>({packages:[floating]}),ctx:{remote:{pluginManager:{listVersions:()=>new Promise(()=>{})}}}}
+assert.match((await discovery.androidCheckRemote(stuck,floating.name,10)).error.message,/超时/)
+const resultsByName = []
+await api.androidCheckAll({getSnapshot:()=>({packages:[floating,{...floating,official:true},pkg]}),
+  checkVersions:async name=>resultsByName.push(name)},()=>{})
+assert.deepEqual(resultsByName,[floating.name,pkg.name])
+console.log('Floating GitHub, archive, link, metadata, timeout, fallback and read-only panel checks passed')
+
 if (process.argv[2]) {
+  const server = readFileSync(process.argv[2]+'/dsh-plugin-manager/lib/index.js','utf8')
+  const body = server.match(/async listVersions\(name, options, signal\) \{[\s\S]+?\n  \}/)?.[0]
+  assert.ok(body,'Expected the compiled Host version reader')
+  // Run the patched method with in-memory profile data, no package install.
+  const fixture = {
+    updateRefusal:()=> 'untracked', bundleManifest:()=>floating, androidManual:discovery.androidManual,
+    androidDiscoveryTarget:discovery.androidDiscoveryTarget, androidVersionLookup:readOnly,
+    readProfileVersionExemptions:()=>({}), evaluatePluginCompatibility:()=>undefined,
+    newerVersions:answer=>answer.versions.map(version=>({version})),
+    versionFacts:m=>({manifest:m,bundle:!!m.dsh?.bundle}),
+    mapConcurrent:async (items,n,fn)=>Promise.all(items.map(fn)),
+    [body.match(/v => (\w+)\.valid\(v\)/)[1]]:{valid}
+  }
+  const service = Function(...Object.keys(fixture),'return ({'+body+'})')(...Object.values(fixture))
+  Object.assign(service,{listing:()=>[floating],profile:{},versionListLimit:20,versionLookupConcurrency:4})
+  const result = await service.listVersions(floating.name,{})
+  assert.equal(result.status,'listed')
+  assert.equal(result.versions[0].version,'3.0.0')
   const client = readFileSync(process.argv[2]+'/dsh-client-ui-plugin-manager/lib/client.js','utf8')
   const fn = client.match(/function updateCandidate\(list\)\{[^{}]+\}/)?.[0]
   assert.ok(fn,'Expected the patched update selector')
@@ -114,7 +185,7 @@ if (process.argv[2]) {
   const control = {
     ...controller, versionChecks:new Map(), patchVersions(id,state){ checks.push(state) },
     ctx:{remote:{pluginManager:{async listVersions(){ throw Error('offline') }}}},
-    ...Function('return ({'+method+'})')(),
+    ...Function('androidCheckRemote','return ({'+method+'})')(discovery.androidCheckRemote),
   }
   await Promise.all([control.checkVersions(name),control.checkVersions(name)])
   assert.deepEqual(checks.map(c=>c.phase),['checking','done'])

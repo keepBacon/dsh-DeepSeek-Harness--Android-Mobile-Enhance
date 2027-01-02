@@ -1,17 +1,5 @@
-// Injected into the pinned DSH Host and browser bundles. Keep these functions
-// self-contained: no extra dependencies, credentials or Android subprocesses.
-export function androidGithub(source) {
-  if (typeof source !== 'string') return
-  const match = /^(?:github:|(?:git\+)?https:\/\/github\.com\/)([a-z0-9-]+)\/([a-z0-9_.-]+?)(?:\.git)?\/?#([^#]+)$/i.exec(source)
-  if (!match || /^\.+$/.test(match[2])) return
-  const parts = match[3].split('&')
-  const sha = parts.find(p => /^[0-9a-f]{40}$/i.test(p))
-  const path = parts.find(p => p.startsWith('path:'))
-  if (!sha || parts.length !== (path ? 2 : 1)) return
-  const dir = path?.slice(5).replace(/^\/+|\/+$/g, '') || ''
-  if (dir && dir.split('/').some(p => !/^[a-z0-9_.-]+$/i.test(p) || /^\.+$/.test(p))) return
-  return { repo: match[1] + '/' + match[2], sha, file: (dir ? dir + '/' : '') + 'package.json' }
-}
+import { androidManual, androidGithub } from './plugin-discovery.mjs'
+export { androidGithub }
 
 export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.now) {
   const recent = new Map()
@@ -49,6 +37,20 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
   }
   async function github(origin, name, signal, valid) {
     const api = 'https://api.github.com/repos/' + origin.repo
+    // A read-only comparison need not resolve a rollback commit. HEAD also
+    // works when anonymous requests to the API are rate limited.
+    if (!origin.sha) {
+      let raw
+      try {
+        raw = await get('https://raw.githubusercontent.com/' + origin.repo + '/HEAD/' + origin.file,
+          AbortSignal.any([signal, AbortSignal.timeout(5000)]), 256 * 1024)
+        JSON.parse(raw)
+      } catch {
+        signal.throwIfAborted()
+        raw = await get(api + '/contents/' + origin.file, signal, 256 * 1024, 'application/vnd.github.raw+json')
+      }
+      return githubPackage(raw, name, valid, 'https://github.com/' + origin.repo + '/blob/HEAD/' + origin.file)
+    }
     const head = (await get(api + '/commits/HEAD', signal, 128 * 1024, 'application/vnd.github.sha')).trim()
     const sha = head.startsWith('{') ? JSON.parse(head).sha : head
     if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/i.test(sha)) throw new Error('Invalid GitHub commit')
@@ -62,13 +64,16 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
       signal.throwIfAborted()
       raw = await get(api + '/contents/' + origin.file + '?ref=' + sha, signal, 256 * 1024, 'application/vnd.github.raw+json')
     }
+    return githubPackage(raw, name, valid, registry)
+  }
+  function githubPackage(raw, name, valid, registry) {
     const pkg = JSON.parse(raw)
     if (pkg.name !== name || typeof pkg.version !== 'string' || !valid(pkg.version))
       throw new Error('GitHub package name or version mismatch')
     return metadata(registry, { [pkg.version]: pkg }, { GitHub: pkg.version })
   }
   async function npm(base, registry, name, signal) {
-    const pack = JSON.parse(await get(base + name, signal, 2 * 1024 * 1024))
+    const pack = JSON.parse(await get(base + name.replace('/', '%2f'), signal, 2 * 1024 * 1024))
     if (pack.name !== name || !pack.versions || Array.isArray(pack.versions)) throw new Error('Invalid package')
     const versions = Object.entries(pack.versions)
     if (!versions.length || versions.length > 1000) throw new Error('Unexpected version count')
@@ -87,19 +92,19 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
   // Share the read, not the caller's cancellation, profile exemptions or update decision.
   async function read(name, target, registry, resolved, signal, valid) {
     const git = target.kind === 'git'
-    const origin = git && androidGithub(target.source)
+    const origin = git && (target.manual ? target.origin : androidGithub(target.source))
     if (git && !origin) return { status: 'refused', problem: 'not-updatable', reason: 'Unsupported Git origin', attempts: [] }
-    const base = registry ?? resolved
+    const base = target.manual && !git ? 'https://registry.npmjs.org/' : registry ?? resolved
     if (!git && (!['https://registry.npmjs.org/', 'https://registry.npmmirror.com/'].includes(base)
-      || !/^[a-z0-9][a-z0-9._-]*$/.test(name))) return
-    const key = JSON.stringify([name, target.installed, target.source, registry, base])
+      || (!target.manual && !/^[a-z0-9][a-z0-9._-]*$/.test(name)))) return
+    const key = JSON.stringify([name, target.manual, target.installed, target.source, registry, base])
     signal?.throwIfAborted()
     const cached = recent.get(key)
     if (cached && now() < cached.until) return cached.value
     recent.delete(key)
     if (!pending.has(key)) {
       const deadline = AbortSignal.timeout(git ? 11000 : 4500)
-      const work = git ? github(origin, name, deadline, valid) : npm(base, registry, name, deadline)
+      const work = git ? github(origin, name, deadline, valid) : npm(base, target.manual ? base : registry, name, deadline)
       pending.set(key, work.then(value => {
         // Never retain full registry documents or an unbounded number of manifests.
         const answer = value.listing.answer
@@ -109,7 +114,7 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
         }
         return value
       }, error => {
-        if (git) return { status: 'refused', problem: 'network', reason: 'GitHub: ' + error.message, attempts: [] }
+        if (git || target.manual) return { status: 'refused', problem: 'network', reason: (git ? 'GitHub: ' : 'npm: ') + error.message, attempts: [] }
         // Public metadata unavailable: defer to the unchanged pnpm registry plan.
       }).finally(() => pending.delete(key)))
     }
@@ -128,10 +133,10 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
 }
 
 export function androidCanList(pkg) {
-  return pkg?.update === 'registry' || (pkg?.update === 'git' && !!androidGithub(pkg.source))
+  return androidManual(pkg) || pkg?.update === 'registry' || (pkg?.update === 'git' && !!androidGithub(pkg.source))
 }
 export function androidUpdateSource(pkg, list) {
-  if (!androidCanList(pkg) || pkg.version !== list.installed) return
+  if (!androidCanList(pkg) || androidManual(pkg) || pkg.version !== list.installed) return
   if (pkg.update === 'registry') {
     if (list.registry?.startsWith('https://github.com/') && /\/commit\/[a-f0-9]{40}$/i.test(list.registry)) return
     return { kind: 'registry', registry: list.registry }
