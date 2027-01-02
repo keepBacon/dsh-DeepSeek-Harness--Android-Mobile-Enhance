@@ -671,6 +671,13 @@ def main():
         sdk = str(stage / "usr/lib/node_modules/@deepseek-ai")
         for script in ("patch-plugin-versions.mjs", "test-plugin-versions.mjs"):
             subprocess.run(["node", str(args.repo / "scripts" / script), sdk], check=True, timeout=45)
+        # Render the staged UI with React DOM in the build workspace only.
+        render_deps = workspace / "plugin-render-deps"
+        subprocess.run(["npm", "install", "--prefix", str(render_deps), "--ignore-scripts",
+                        "--no-audit", "--no-fund", "--no-save", "--package-lock=false",
+                        "react@19.3.1", "react-dom@19.3.1", "scheduler@0.28.0"], check=True, timeout=150)
+        subprocess.run(["node", str(args.repo / "scripts/test-plugin-versions-render.mjs"),
+                        sdk, str(render_deps)], check=True, timeout=45)
         patch_web_fetch_limits(stage)
         stage_modsearch(stage, workspace)
         install_typescript(stage, workspace)

@@ -5,7 +5,7 @@ import * as helpers from './android-plugin-versions.mjs'
 
 import * as discovery from './plugin-discovery.mjs'
 
-const marker = '/* DSH Android plugin discovery v2 */'
+const marker = '/* DSH Android plugin discovery v3 */'
 const shared = [discovery.androidGithub,discovery.androidManual,discovery.androidRepository].join('\n')
 function replace(source, pattern, value, count = 1) {
   let seen = 0
@@ -61,11 +61,19 @@ function client(source) {
   source = replace(source, '!version.prerelease&&version.incompatible', 'androidChannel(list.installed,version)&&version.incompatible')
   source = replace(source, /(\[prereleases,setPrereleases\]=.{1,70}?)\(false\)/g, (_, start) => start + '(/^\\d+\\.\\d+\\.\\d+-/.test(list.installed))')
   source = replace(source, 'if(!listsVersions)return null',
-    'if(androidManual(pkg))return androidDiscoveryPanel(react_jsx_runtime.jsxs,pkg,check,onCheck,busy,PluginManagerPage_module_css_default);if(!listsVersions)return null')
+    'if(androidManual(pkg))return androidDiscoveryPanel(react_jsx_runtime,pkg,check,onCheck,busy,PluginManagerPage_module_css_default);if(!listsVersions)return null')
   source = replace(source, 'const newer=versionUpdate(versions)', 'const newer=androidManual(pkg)?void 0:versionUpdate(versions)')
-  return source + '\n' + marker + '\n' + shared + '\n' + [discovery.androidBinding,discovery.androidDiscoveryPanel,
-    discovery.androidCheckRemote,helpers.androidCanList,helpers.androidCheckAll,
-    helpers.androidExpired,helpers.androidUpdateSource,helpers.androidChannel].join('\n') + '\n'
+  source = replace(source, 'jsx)(VersionSection,{pkg,check:versions,',
+    'jsx)(AndroidVersionSection,{pkg,check:versions,')
+  source = replace(source, 'onCheck:checkVersions,onUpdate:updateVersion})',
+    'onCheck:checkVersions,onUpdate:updateVersion},pkg.name)')
+  // Stay inside the registered module, not the global WebView script scope.
+  const functions = [discovery.androidBinding,discovery.androidDiscoveryPanel,
+    discovery.androidCheckRemote,discovery.androidVersionBoundary,helpers.androidCanList,
+    helpers.androidCheckAll,helpers.androidExpired,helpers.androidUpdateSource,helpers.androidChannel]
+  const additions = '\n' + marker + '\n' + shared + '\n' + functions.join('\n') +
+    '\nconst AndroidVersionSection = androidVersionBoundary(react,react_jsx_runtime,VersionSection);\n'
+  return replace(source, 'return module.exports},meta:', additions + 'return module.exports},meta:')
 }
 const out = []
 for (const [file, transform] of [['dsh-plugin-manager/lib/index.js',host],['dsh-client-ui-plugin-manager/lib/client.js',client]]) {

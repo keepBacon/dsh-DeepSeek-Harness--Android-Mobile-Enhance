@@ -30,3 +30,5 @@ jobs:
           node scripts/patch-plugin-versions.mjs "$SDK"
           node scripts/patch-plugin-versions.mjs "$SDK"
           node scripts/test-plugin-versions.mjs "$SDK"
+          npm install --prefix "$RUNNER_TEMP/plugin-render" --ignore-scripts --no-audit --no-fund --no-save --package-lock=false react@19.3.1 react-dom@19.3.1 scheduler@0.28.0
+          node scripts/test-plugin-versions-render.mjs "$SDK" "$RUNNER_TEMP/plugin-render"

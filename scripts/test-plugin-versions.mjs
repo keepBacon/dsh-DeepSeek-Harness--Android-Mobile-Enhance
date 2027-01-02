@@ -131,7 +131,11 @@ assert.deepEqual(recovered.listing.answer.versions,['3.0.0'])
 const stale = await api.androidVersionReader(async () => Response.json({...remote,name:'not-the-package'}))
   .read(floating.name,manual,null,null,null,valid)
 assert.equal(stale.status,'refused')
-const panel = discovery.androidDiscoveryPanel((tag,props)=>({tag,props}),floating,
+const jsx = (tag,props) => {
+  if (tag === 'input') assert.ok(!Object.hasOwn(props,'children'))
+  return {tag,props}
+}
+const panel = discovery.androidDiscoveryPanel({jsx,jsxs:jsx},floating,
   {phase:'done',list:{status:'listed',versions:[remote],registry:revision.listing.registry}},()=>{},false,{})
 assert.match(JSON.stringify(panel),/发现新版本 3\.0\.0/)
 assert.match(JSON.stringify(panel),/手动更新/)

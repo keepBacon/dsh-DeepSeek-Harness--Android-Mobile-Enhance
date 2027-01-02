@@ -83,8 +83,13 @@ export async function androidCheckRemote(controller, name, timeout = 35000) {
   } finally { clearTimeout(timer) }
 }
 
-export function androidDiscoveryPanel(jsx, pkg, check, onCheck, busy, css) {
-  const h = (tag,props,...children) => jsx(tag,{...props,children:children.length === 1 ? children[0] : children})
+export function androidDiscoveryPanel(runtime, pkg, check, onCheck, busy, css) {
+  // A void element such as <input> must not receive even an empty children array.
+  const h = (tag,props,...children) => {
+    if (!children.length) return runtime.jsx(tag,props)
+    if (children.length === 1) return runtime.jsx(tag,{...props,children:children[0]})
+    return runtime.jsxs(tag,{...props,children})
+  }
   const loading = !check || check.phase === 'checking'
   const list = check?.list
   const latest = list?.versions?.[0]
@@ -126,4 +131,31 @@ export function androidDiscoveryPanel(jsx, pkg, check, onCheck, busy, css) {
           onInput:event=>event.currentTarget.setCustomValidity('')}),
         h('button',{type:'submit',disabled,style:control},'保存并检查')),
       h('div',{style:muted},'GitHub 查询默认分支，子目录可加 #path:目录。填写 npm 会向公开 npm 源查询当前包名。留空恢复自动识别。')))
+}
+
+// Only isolate the version widget. A failed check must not unmount the
+// package description, controls or the navigation back to the list.
+export function androidVersionBoundary(React, runtime, VersionSection) {
+  if (typeof React.Component !== 'function') return VersionSection
+  return class VersionBoundary extends React.Component {
+    state = { failed:false }
+    static getDerivedStateFromError() { return { failed:true } }
+    componentDidCatch(error) {
+      console.error('[DSH] Plugin version panel render failed',error)
+    }
+    render() {
+      if (!this.state.failed) return runtime.jsx(VersionSection,{...this.props})
+      return runtime.jsxs('section',{
+        'data-plugin-version-error':true,role:'alert',
+        children:[
+          runtime.jsx('p',{children:'版本信息暂时无法显示，其他插件设置仍可使用。'}),
+          runtime.jsx('button',{type:'button',disabled:this.props.busy,children:'重新检查',
+            onClick:() => {
+              this.props.onCheck()
+              this.setState({failed:false})
+            }})
+        ]
+      })
+    }
+  }
 }
