@@ -1,0 +1,42 @@
+name: Verify Android plugin update integration
+on:
+  push:
+    branches: ['feature/upgrade-dsh-v0.3.0-rc.4-android']
+    paths:
+      - '.github/workflows/validate-plugin-updates.yml'
+      - 'scripts/*plugin-versions*.mjs'
+permissions:
+  contents: read
+jobs:
+  published-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check published Host and browser bundles against Android patch anchors
+        run: |
+          set -euo pipefail
+          export SDK="$RUNNER_TEMP/dsh-plugin-contract"
+          mkdir -p "$SDK"
+          for package in dsh-plugin-manager dsh-client-ui-plugin-manager; do
+            mkdir "$SDK/$package"
+            archive=$(npm pack --silent --ignore-scripts "@deepseek-ai/$package@0.3.0-rc.4")
+            tar -xzf "$archive" --strip-components=1 -C "$SDK/$package"
+          done
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          for(const [file,anchors] of [
+            ['dsh-plugin-manager/lib/index.js',['async listVersions(', 'which lists no versions','versionLookupConcurrency','async askRegistries(','async registries(']],
+            ['dsh-client-ui-plugin-manager/lib/client.js',['.listVersions(', 'checkAllVersions(', 'openGitUpdate:', 'openUpdate:', '.update===','data-plugin-versions','versionChecks','prerelease']]
+          ]){
+            const source=readFileSync(process.env.SDK+'/'+file,'utf8')
+            console.log(file,source.length)
+            for(const key of anchors){
+              const idx=source.indexOf(key)
+              console.log(key,source.split(key).length-1,idx<0?'':source.slice(Math.max(0,idx-70),idx+145).replace(/\s+/g,' '))
+            }
+          }
+          JS
