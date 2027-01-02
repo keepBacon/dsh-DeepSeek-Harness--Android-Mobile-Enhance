@@ -63,6 +63,7 @@ for (const manifest of [{...latest,name:'other'},{...latest,version:'bad'}]) {
 let reads = 0
 const registry = 'https://registry.npmjs.org/'
 const versions = Object.fromEntries(Array.from({length:20}, (_,i) => ['1.0.'+i,{...latest,version:'1.0.'+i}]))
+versions['1.0.0'] = { name, version:'1.0.0', dsh:{bundle:{}} }
 const npm = api.androidVersionReader(async () => {
   reads++
   return Response.json({name,versions})
@@ -72,6 +73,8 @@ for (const [id,source] of [[name,'https://private.invalid/'],['@private/pkg',reg
 assert.equal(reads,0)
 const all = await npm.read(name,{kind:'registry'},null,registry)
 for (const v of all.listing.answer.versions) assert.equal(all.detail(v).answer.version,v)
+assert.deepEqual(all.detail('1.0.0').answer, versions['1.0.0'])
+assert.deepEqual(all.detail('1.0.1').answer, versions['1.0.1'])
 assert.equal(reads,1)
 const oversized = api.androidVersionReader(async () => new Response('',{headers:{'content-length':'99999999'}}))
 assert.equal(await oversized.read(name,{kind:'registry'},registry),undefined)

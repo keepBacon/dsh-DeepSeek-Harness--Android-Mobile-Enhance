@@ -75,8 +75,12 @@ export function androidVersionReader(fetchImpl = globalThis.fetch, now = Date.no
     const manifests = Object.create(null)
     for (const [version, entry] of versions) {
       if (entry.name !== name || entry.version !== version) throw new Error('Invalid manifest')
-      const { engines, peerDependencies, deprecated, dsh } = entry
-      manifests[version] = { name, version, engines, peerDependencies, deprecated, dsh }
+      // DSH distinguishes absent fields from present non-object fields.
+      const manifest = { name, version }
+      for (const field of ['engines', 'peerDependencies', 'deprecated', 'dsh']) {
+        if (Object.hasOwn(entry, field)) manifest[field] = entry[field]
+      }
+      manifests[version] = manifest
     }
     return metadata(registry, manifests, pack['dist-tags'], pack.time)
   }
